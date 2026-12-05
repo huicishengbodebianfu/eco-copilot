@@ -26,7 +26,8 @@
 //     LF 计数 361 而记录 362 条，文件末字节是 `}`（`..."yAxisDirection":"up"}`）。
 //     `.ecfg` / `.epcb2` 则是正常的 `|` + LF 收尾。
 //     ⇒ 处理方式：`parseRecord` 仍严格按 §5.1 —— 缺行尾 `|` 的行返回 `null`（brief 用例 2
-//       固定了这条语义，不改它）；只在 `semanticKeys` 里对**文件最后一段**做一次"补 `|` 重试"。
+//       固定了这条语义，不改它）；只在 `semanticKeys` 里对**最后一个非空行**做一次"补 `|` 重试"
+//       （末尾可能还留着尾随 LF / 空行，所以取最后一个非空段而不是最后一个切分段）。
 //       于是真实文件里那条未收尾的尾记录照常进入语义哈希 / 几何哈希 —— 否则"改的正好是最后
 //       一个图元"这种最容易发生的 ECO 场景会算出未变的哈希，等于在最关键处失效。
 //       真被截断的记录补上 `|` 后仍然不是合法 JSON，照旧丢弃，不会把残缺片段当成数据。
@@ -136,7 +137,10 @@ function semanticKey(record, types) {
 /** 一段记录流文本 → 排序后的语义排序键列表。 */
 function semanticKeys(text, types) {
   const chunks = String(text ?? '').split('\n');
-  const lastIndex = chunks.length - 1;
+  // 末尾可能只剩空行 / 尾随 LF（写回记录流时很容易留下）：重试点取**最后一个非空段**，
+  // 否则 `raw` 与 `raw + "\n"` 会对同一份内容算出两个哈希。
+  let lastIndex = chunks.length - 1;
+  while (lastIndex >= 0 && chunks[lastIndex].trim() === '') lastIndex -= 1;
   const keys = [];
   for (let index = 0; index < chunks.length; index += 1) {
     const line = chunks[index];
