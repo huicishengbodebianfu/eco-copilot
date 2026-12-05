@@ -7,8 +7,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/",
-    "e2e": "node --test test/e2e/",
+    "test": "node --test test/*.test.js",
+    "e2e": "node --test test/e2e/*.test.js",
     "snapshot": "node scripts/snapshot-cli.js"
   },
   "dependencies": {}
