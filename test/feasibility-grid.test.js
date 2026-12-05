@@ -18,6 +18,74 @@ function countMarked(grid) {
   return marked;
 }
 
+// ---- 测试侧独立几何工具（不复用被测实现，用于逐格核对"格矩形到线段距离"）----
+
+function pointSegmentDist2(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = 0;
+  if (len2 > 0) {
+    t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+  }
+  const qx = px - (ax + dx * t);
+  const qy = py - (ay + dy * t);
+  return qx * qx + qy * qy;
+}
+
+function pointRectDist2(px, py, left, top, right, bottom) {
+  const nx = px < left ? left : px > right ? right : px;
+  const ny = py < top ? top : py > bottom ? bottom : py;
+  const qx = nx - px;
+  const qy = ny - py;
+  return qx * qx + qy * qy;
+}
+
+function segmentHitsRect(ax, ay, bx, by, left, top, right, bottom) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  let t0 = 0;
+  let t1 = 1;
+  if (dx === 0) {
+    if (ax < left || ax > right) return false;
+  } else {
+    let a = (left - ax) / dx;
+    let b = (right - ax) / dx;
+    if (a > b) { const s = a; a = b; b = s; }
+    if (a > t0) t0 = a;
+    if (b < t1) t1 = b;
+    if (t0 > t1) return false;
+  }
+  if (dy === 0) {
+    if (ay < top || ay > bottom) return false;
+  } else {
+    let a = (top - ay) / dy;
+    let b = (bottom - ay) / dy;
+    if (a > b) { const s = a; a = b; b = s; }
+    if (a > t0) t0 = a;
+    if (b < t1) t1 = b;
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+
+// 线段到轴对齐矩形的距离平方：相交/包含为 0，否则 min(4 角点到线段, 两端点到矩形)。
+function segmentRectDist2(ax, ay, bx, by, left, top, right, bottom) {
+  if (segmentHitsRect(ax, ay, bx, by, left, top, right, bottom)) return 0;
+  let best = pointSegmentDist2(left, top, ax, ay, bx, by);
+  for (const [px, py] of [[right, top], [left, bottom], [right, bottom]]) {
+    const d = pointSegmentDist2(px, py, ax, ay, bx, by);
+    if (d < best) best = d;
+  }
+  const dA = pointRectDist2(ax, ay, left, top, right, bottom);
+  if (dA < best) best = dA;
+  const dB = pointRectDist2(bx, by, left, top, right, bottom);
+  if (dB < best) best = dB;
+  return best;
+}
+
 test('1. 单位：坐标与步长都是 mil，格宽等于 step', () => {
   const grid = new Grid({ minX: 0, minY: 0, maxX: 1000, maxY: 1000, step: 100 });
 
@@ -233,4 +301,98 @@ test('12. 完全在板框之外的图形一格都不挡，贴边相交的仍要�
   assert.strictEqual(touchRight.isBlocked(100, 50), true);
   assert.strictEqual(touchRight.isBlocked(85, 50), false); // 倒数第二列不涉及
   assert.strictEqual(countMarked(touchRight), 7); // 仅第 9 列（[90,100)）的第 2..8 行
+});
+
+test('13. 判定口径 = 格矩形到线段距离：45° 斜线全板逐格核对', () => {
+  const grid = makeGrid();
+  grid.blockSegment(0, 0, 100, 100, 0); // halfWidth 0 → 膨胀半径 = step = 10
+  const radius = grid.step;
+  const r2 = radius * radius;
+  let shouldBlock = 0;
+  let shouldClear = 0;
+
+  // 不只采样线段上的点：对全板每一格，用测试侧独立的几何工具算出
+  // "格矩形到线段的最近距离"，凡距离 < radius 的格都必须被挡。
+  for (let cy = 0; cy < grid.NY; cy += 1) {
+    const top = grid.minY + cy * grid.step;
+    const bottom = top + grid.step;
+    for (let cx = 0; cx < grid.NX; cx += 1) {
+      const left = grid.minX + cx * grid.step;
+      const right = left + grid.step;
+      const d2 = segmentRectDist2(0, 0, 100, 100, left, top, right, bottom);
+      const [wx, wy] = grid.toWorld(cx, cy);
+      const blocked = grid.isBlocked(wx, wy);
+
+      if (d2 < r2 - 1e-9) {
+        shouldBlock += 1;
+        assert.strictEqual(
+          blocked,
+          true,
+          `格(${cx},${cy}) 距线段 ${Math.sqrt(d2).toFixed(3)} < ${radius}，必须被挡`,
+        );
+      } else if (d2 > r2 + 1e-9) {
+        shouldClear += 1;
+        assert.strictEqual(
+          blocked,
+          false,
+          `格(${cx},${cy}) 距线段 ${Math.sqrt(d2).toFixed(3)} > ${radius}，不应被挡`,
+        );
+      }
+    }
+  }
+
+  // 反向自检：本用例必须同时存在大量"该挡"和"该空"的格，
+  // 否则只测线段所在格就退化成"只采样线段上的点"。
+  assert.ok(shouldBlock >= 30, `该被挡的格太少（${shouldBlock}），用例失去鉴别力`);
+  assert.ok(shouldClear >= 20, `该空的格太少（${shouldClear}），用例失去鉴别力`);
+});
+
+test('14. 端点半圆方向：端点外侧但距离 < radius 的格必须被挡', () => {
+  const grid = makeGrid();
+  grid.blockSegment(55, 45, 55, 55, 0); // 半径 = step = 10
+
+  // 上端点 (55,55) 正上方一格：格 [50,60]×[60,70] 的最近点 (55,60) 距端点 5 < 10。
+  assert.strictEqual(grid.isBlocked(55, 65), true);
+  // 斜上方一格：格 [40,50]×[60,70] 的最近点 (50,60) 距端点 sqrt(50)=7.07 < 10。
+  assert.strictEqual(grid.isBlocked(45, 65), true);
+  // 右侧对称（同时覆盖线段自身格）。
+  assert.strictEqual(grid.isBlocked(65, 65), true);
+  // 再远一格超出半径。
+  assert.strictEqual(grid.isBlocked(55, 75), false);
+  assert.strictEqual(grid.isBlocked(35, 65), false);
+  // 下端点 (55,45) 下方同理。
+  assert.strictEqual(grid.isBlocked(55, 35), true);
+  assert.strictEqual(grid.isBlocked(55, 25), false);
+});
+
+test('15. halfWidth=0 时膨胀半径完全来自 step', () => {
+  const grid = makeGrid();
+  grid.blockSegment(30, 55, 70, 55, 0); // 半径 = 10
+
+  // 竖直距离 5 的行被挡，竖直距离 15 的行不挡。
+  assert.strictEqual(grid.isBlocked(50, 45), true);
+  assert.strictEqual(grid.isBlocked(50, 65), true);
+  assert.strictEqual(grid.isBlocked(50, 35), false);
+  assert.strictEqual(grid.isBlocked(50, 75), false);
+
+  // 右端点外斜向：格 [70,80]×[40,50] 最近点 (70,50) 距端点 (70,55) 为 5 < 10。
+  assert.strictEqual(grid.isBlocked(75, 45), true);
+  // 再右一格：格 [80,90]×[40,50] 最近点 (80,50) 距端点 sqrt(125)=11.18 > 10。
+  assert.strictEqual(grid.isBlocked(85, 45), false);
+});
+
+test('16. 退化线段（起终点重合）与 blockCircle 产生同一批格', () => {
+  // 半径都是 halfWidth + step：0 + 10 与显式 10 必须逐格相同。
+  const seg = makeGrid();
+  seg.blockSegment(55, 55, 55, 55, 0);
+  const circle = makeGrid();
+  circle.blockCircle(55, 55, 10);
+  assert.deepStrictEqual(Array.from(seg.obstacles), Array.from(circle.obstacles));
+
+  // 非零 halfWidth、非格心坐标同样必须一致（半径 4 + 10 = 14）。
+  const seg2 = makeGrid();
+  seg2.blockSegment(23.7, 71.2, 23.7, 71.2, 4);
+  const circle2 = makeGrid();
+  circle2.blockCircle(23.7, 71.2, 14);
+  assert.deepStrictEqual(Array.from(seg2.obstacles), Array.from(circle2.obstacles));
 });
