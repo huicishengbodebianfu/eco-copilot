@@ -13,7 +13,7 @@ const path = require('node:path');
 const { parseBom, diffBom } = require('../src/verify/bom');
 const { renderEcoReport } = require('../src/eco/report');
 const { verify, captureBefore, compareNetlists } = require('../src/verify/verify');
-const { detectCli, doctor, openProject, closeSession } = require('../src/client/cli');
+const { detectCli, doctor, run, openProject, closeSession } = require('../src/client/cli');
 const { snapshot } = require('../src/snapshot');
 const { readIdentity } = require('../src/model/project');
 
@@ -269,6 +269,25 @@ test('网表不可用时 available:false，原因同时写明改前/改后', () 
 // 真会话复验（客户端不可用才 skip；必须在 os.tmpdir() 的 fixture 拷贝上跑）
 // ---------------------------------------------------------------------------
 
+// 共享客户端串行化：全套测试并行时其它测试文件也在开 lceda-pro 会话。
+// 本机 4 核，多个客户端同时跑会让彼此的 invoke 排队超过各自预算（实测 model/execute
+// 的 90s 预算被并发拖爆）。本用例在开自己的会话前先等其它会话关闭（最多 5 分钟；
+// 等不到也继续，最终是否可用由 doctor 与真实调用决定，这里只降低互相拖垮的概率）。
+async function waitForIdleClient(timeoutMs = 300000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let sessions = [];
+    try {
+      const envelope = await run(['session', 'list']);
+      sessions = Array.isArray(envelope.value) ? envelope.value : [];
+    } catch {
+      return false; // 查不到会话表就放弃协调，不影响用例本身
+    }
+    if (!sessions.some((session) => session && session.status !== 'closed')) return true;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return false;
+}
 test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', async (t) => {
   let env = null;
   try {
@@ -290,6 +309,9 @@ test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', as
     t.skip('客户端未连接（doctor connected:false）');
     return;
   }
+
+  // 与其它测试文件的真会话错峰，避免把共享客户端压到 invoke 排队超时。
+  await waitForIdleClient();
 
   const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'eco-verify-test-'));
   const copy = path.join(tmp, 'board');
@@ -354,3 +376,4 @@ test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', as
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
