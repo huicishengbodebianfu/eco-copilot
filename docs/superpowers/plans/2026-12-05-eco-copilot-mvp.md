@@ -86,9 +86,11 @@ E:\pcb\                              ← 仓库根（本次参赛仓库）
 ## Task 1: 语义哈希与快照
 
 **Files:**
-- Create: `src/snapshot.js`, `scripts/snapshot-cli.js`
+- Create: `src/snapshot.js`, `scripts/snapshot-cli.js`, `package.json`
 - Test: `test/snapshot.test.js`
 - Fixture: `fixtures/mini/`（`X.eprj3` 索引 + `sch/S1/P1.esch2`，各含 3–5 条记录）
+
+> `package.json` 在本任务建立（`private:true`、`dependencies:{}`、`scripts: {test, e2e, snapshot}`），因为后续所有任务的 `node --test` 都依赖它。Task 9 不再创建它。
 
 **Interfaces:**
 - Produces: `parseRecord(line: string): {type: string, ticket: any, id: any, payload: object} | null`
@@ -294,9 +296,10 @@ test('assertSupported 对未找到客户端抛错', () => {
   assert.throws(() => assertSupported({ ok: false, reason: 'not found' }), /UNSUPPORTED_CLIENT/);
 });
 
-test('run 解析 JSON 信封', async () => {
-  const r = await run(['--help']);
-  assert.equal(typeof r, 'object');
+test('run 解析 JSON 信封（用 mode query 这类真返回 JSON 的命令）', async () => {
+  const r = await run(['mode', 'query']);
+  assert.equal(r.ok, true);
+  assert.ok(['ONLINE', 'HALF_OFFLINE', 'OFFLINE'].includes(r.value.mode));
 });
 ```
 
@@ -341,9 +344,10 @@ git commit -m "feat(client): CLI 检测、版本门与会话生命周期"
 ## Task 4: L1 工程模型读取
 
 **Files:**
-- Create: `src/model/project.js`
-- Test: `test/model.test.js`
-- Fixture: `fixtures/board/`（R1Spike 冻结副本，含 U1=8脚、U2=8脚、U3=16脚）
+- Create: `src/model/project.js`, `test/model.test.js`
+- Fixture: `fixtures/board/`（**重建**的干净 R1Spike 副本：U1=MCU8_SO8、U2=MCU8B_SO8、U3=MCU16_SO16；外加一处人为禁布区，供 TC3 确定性使用）
+
+> `fixtures/board` 必须**重新生成**，不能直接拷 `_spike/r1`——那份已被 R1 实验改过（U1 已变成 MCU8B）。重建命令见 `_spike/r1` 的建工程过程：`init.js` → `generate-symbol.js`（MCU8/MCU8B/MCU16）→ `generate-footprint.js`（SO8/SO16）→ `add-symbol.js`（U1/U2/U3）。重建后提交进仓库。
 
 **Interfaces:**
 - Produces: `readIdentity(sessionId): Promise<{projectId: string, schematicName: string, pageName: string}>`（内部先 `waitForReady`）
@@ -411,6 +415,7 @@ git commit -m "feat(model): L1 工程模型读取，含引脚几何"
 
 **Interfaces:**
 - Produces: `assertPinSetCompatible(fromPins: Array<{pinNumber: string}>, toPins: Array<{pinNumber: string}>): void`（不等则 `throw new Error('REPLACE_PIN_SET_MISMATCH: ...')`）
+- Produces: `readTargetPinNumbers(sessionId, libraryUuid: string, name: string): Promise<Array<{pinNumber: string}>>`——替换前从目标器件读取引脚号集合。**取不到必须抛 `TARGET_PINS_UNAVAILABLE` 并拒绝执行**，绝不盲写（盲写等于把本地预检降级成事后发现）
 - Produces: `checkPinDisplacement(before, after): {moved: boolean, movedPins: string[]}`
 - Produces: `guardedReplace({sessionId, identity, primitiveId, fromPins, libraryUuid, name, toPins, sheetFile, semanticHashFn}): Promise<{ok: boolean, before: string, after: string, needsRepair: boolean, movedPins: string[]}>`
 - Produces: `remapNets(sessionId, identity, updates: Array<{primitiveId: string, net: string}>): Promise<void>`
@@ -694,16 +699,16 @@ git commit -m "test(e2e): 三个可复现案例，含失败路径零写操作断
 ## Task 9: README、目标验收表与参赛话题
 
 **Files:**
-- Create: `README.md`（仓库根）、`.gitignore`、`package.json`
-- Modify: 无
+- Create: `README.md`
+- Modify: 无（`package.json` 与 `.gitignore` 已在 Task 1 与 setup 阶段建立，本任务只核对）
 
-- [ ] **Step 1: 写 `package.json`**
+- [ ] **Step 1: 核对 `package.json` 的 scripts 与说明一致**
 
-`name: "eco-copilot"`、`private: true`、`engines.node: ">=18"`、`scripts`: `test`=`node --test test/`、`e2e`=`node --test test/e2e/`、`snapshot`=`node scripts/snapshot-cli.js`（该 CLI 入口在 Task 1 一并实现：`node scripts/snapshot-cli.js <dir>` 打印 `snapshot()` 的 JSON）。**`dependencies` 必须为空对象**。
+确认 `scripts.test`=`node --test test/`、`scripts.e2e`=`node --test test/e2e/`、`scripts.snapshot` 存在且 `dependencies` 为空对象；与 README 中写的命令逐条对齐，不一致就改 README 而不是改脚本。
 
-- [ ] **Step 2: 写 `.gitignore`**
+- [ ] **Step 2: 核对 `.gitignore`**
 
-内容：`_ref/`、`_spike/`、`_setup/`、`node_modules/`、`.tmp/`。
+必须包含 `_ref/`、`_spike/`、`_setup/`、`_probe/`、`.scratch/`、`node_modules/`、`.tmp/`、`.superpowers/`。
 
 - [ ] **Step 3: 写中文 README**
 
@@ -729,4 +734,5 @@ git commit -m "docs: 中文 README、目标验收表 A1-A12 与参赛话题"
 - **未覆盖而需在实现时补的**：命令组事务（`beginCommandGroup`/`rollbackCommandGroup`）在 spec §5.3 有要求，但本计划把它放在 Task 5 的调用方（`guardedReplace` 的编排层），未单列任务——因为它不产生独立可测的交付物。实现 Task 8 时必须显式包裹命令组并断言回滚路径。
 - **比例检查**：spec 394 行、计划约 580 行，未出现大段函数体转写；代码块仅用于测试断言与关键签名。
 - **自审后修正的 6 处**：① `test/client.test.js` 多出一个 `});`；② `readComponent`（单器件入口）原本无任务定义，已补进 Task 4 Interfaces；③ `buildObstaclesFromProject` 原本被 TC3 使用却无定义，已补进 Task 2 Produces；④ `guardedReplace` 的 `needsRepair`/`movedPins` 未在接口声明，已补；⑤ `copyDir` 未定义，已补 `test/e2e/_helpers.js`；⑥ Task 9 的 `snapshot` npm script 原为占位 `...`，已改为具名的 `scripts/snapshot-cli.js` 并在 Task 1 落文件。
-- **一处诚实标注**：TC3 依赖"该 fixture 确实布不通"这个前提。计划里明确要求先验证前提、必要时给 fixture 加禁布区，**不允许把可行硬改为不可行的断言**——这正是 spec §2.3 反目标所禁止的做法。
+- **一处诚实标注**：TC3 依赖"该 fixture 确实布不通"这个前提。计划里明确要求先验证前提、必要时给 fixture 加禁布区，**不允许把可行硬改为不可行的断言**——这正是 spec §2.3 反目标所禁止的做法。Task 4 重建 fixture 时已要求写入一处人为禁布区，TC3 直接用它。
+- **预检后修正的 3 处**（控制者在派发前改计划，理由见 ledger 预检表）：① `package.json` 由 Task 1 建立，Task 9 改为只核对（原 Task 8/9 都会动它，顺序冲突）；② Task 3 的 `run` 测试原来用 `--help`（非 JSON），改为 `mode query`；③ Task 5 原缺"替换前如何拿到目标器件引脚号"，补 `readTargetPinNumbers` 且取不到即拒绝执行。
