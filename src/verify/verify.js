@@ -54,6 +54,8 @@ const WAIT_PROJECT_MS = 30000;
 const MAX_BOM_BYTES = 8 * 1024 * 1024;
 const RATLINE_PAGE_LIMIT = 200;
 const RATLINE_MAX_PAGES = 200;
+// 飞线计算收敛轮询上限：状态不是 active 时最多等这么久，超时即判“计数不可信”。
+const RATLINE_ACTIVE_WAIT_MS = 15000;
 
 // ---------------------------------------------------------------------------
 // 会话内代码
@@ -274,46 +276,82 @@ try {
       } else {
         pcbOut = { ok: true, uuid: String(pcb.uuid || ''), name: String(pcb.name || '') };
 
-        // 残留飞线：分页读完，计数是实测值。
-        let ratFailed = false;
+        // 残留飞线：先等飞线计算收敛，再分页读完，最后与客户端 total 交叉校验。
+        // “可能没算完的 0”绝不能写成实测通过：状态不 active / 分页截断 / 计数对不上
+        // 一律返回 ok:false，由 Node 侧降级为 available:false 并在报告里摆出两个数。
         try {
-          const status = await eda.pcb_Document.getCalculatingRatlineStatus();
-          if (String(status) !== 'active') {
-            try { await eda.pcb_Document.startCalculatingRatline(); } catch (e) { /* 起不来就按当前状态读 */ }
-            await ecoSleep(1500);
+          let status = String(await eda.pcb_Document.getCalculatingRatlineStatus());
+          if (status !== 'active') {
+            try { await eda.pcb_Document.startCalculatingRatline(); } catch (e) { /* 起不来就继续轮询状态 */ }
+            let waited = 0;
+            while (status !== 'active' && waited < ${RATLINE_ACTIVE_WAIT_MS}) {
+              await ecoSleep(500);
+              waited += 500;
+              try { status = String(await eda.pcb_Document.getCalculatingRatlineStatus()); } catch (e) { status = 'status-error'; }
+            }
           }
-          let cursor;
-          let pages = 0;
-          let total = 0;
-          let hasMore = false;
-          let truncated = false;
-          let clientTotal = null;
-          const sampleNets = [];
-          do {
-            const page = await eda.pcb_Document.getRatlines({ limit: ${RATLINE_PAGE_LIMIT}, cursor: cursor });
-            if (!page) { ratFailed = true; ratlineOut = { ok: false, reason: 'getRatlines 返回 null' }; break; }
-            const items = Array.isArray(page.items) ? page.items : [];
-            total += items.length;
-            pages += 1;
-            for (const item of items) {
-              if (item && item.net && sampleNets.length < 20 && sampleNets.indexOf(String(item.net)) < 0) {
-                sampleNets.push(String(item.net));
+          if (status !== 'active') {
+            ratlineOut = {
+              ok: false,
+              reason: '飞线计算未在 ${RATLINE_ACTIVE_WAIT_MS}ms 内进入 active（当前 ' + status + '），计数不可信',
+            };
+          } else {
+            let cursor;
+            let pages = 0;
+            let total = 0;
+            let hasMore = false;
+            let truncated = false;
+            let clientTotal = null;
+            let pageFailed = false;
+            const sampleNets = [];
+            do {
+              const page = await eda.pcb_Document.getRatlines({ limit: ${RATLINE_PAGE_LIMIT}, cursor: cursor });
+              if (!page) { pageFailed = true; ratlineOut = { ok: false, reason: 'getRatlines 返回 null', pages: pages }; break; }
+              const items = Array.isArray(page.items) ? page.items : [];
+              total += items.length;
+              pages += 1;
+              for (const item of items) {
+                if (item && item.net && sampleNets.length < 20 && sampleNets.indexOf(String(item.net)) < 0) {
+                  sampleNets.push(String(item.net));
+                }
+              }
+              if (typeof page.total === 'number') clientTotal = page.total;
+              hasMore = !!page.hasMore;
+              cursor = page.nextCursor;
+              if (pages >= ${RATLINE_MAX_PAGES} && hasMore) { truncated = true; break; }
+            } while (hasMore);
+            if (!pageFailed) {
+              if (truncated) {
+                ratlineOut = {
+                  ok: false,
+                  reason: '分页达到 ${RATLINE_MAX_PAGES} 页上限，计数不完整',
+                  count: total,
+                  clientTotal: clientTotal,
+                  pages: pages,
+                  truncated: true,
+                  sampleNets: sampleNets,
+                };
+              } else if (typeof clientTotal === 'number' && clientTotal !== total) {
+                ratlineOut = {
+                  ok: false,
+                  reason: '分页累加 ' + total + ' 条与客户端 total ' + clientTotal + ' 条不一致（可能未算完）',
+                  count: total,
+                  clientTotal: clientTotal,
+                  pages: pages,
+                  truncated: false,
+                  sampleNets: sampleNets,
+                };
+              } else {
+                ratlineOut = {
+                  ok: true,
+                  count: total,
+                  pages: pages,
+                  truncated: false,
+                  clientTotal: clientTotal,
+                  sampleNets: sampleNets,
+                };
               }
             }
-            if (typeof page.total === 'number') clientTotal = page.total;
-            hasMore = !!page.hasMore;
-            cursor = page.nextCursor;
-            if (pages >= ${RATLINE_MAX_PAGES} && hasMore) { truncated = true; break; }
-          } while (hasMore);
-          if (!ratFailed) {
-            ratlineOut = {
-              ok: true,
-              count: total,
-              pages: pages,
-              truncated: truncated,
-              clientTotal: clientTotal,
-              sampleNets: sampleNets,
-            };
           }
         } catch (e) {
           ratlineOut = { ok: false, reason: '飞线计数失败：' + String((e && e.message) || e) };
@@ -606,6 +644,47 @@ function readBeforeBom(beforeSnapshot) {
   return { rows: null, reason: '改前 BOM 格式无法识别' };
 }
 
+/**
+ * 飞线计数的完整性守卫（复审 Important 2）。
+ * 只有「状态 active、分页未截断、分页累加与客户端 page.total 一致」才算实测通过；
+ * 任一不满足都降级为 `available:false`，并保留两个计数供报告写出差值——
+ * 一个可能没算完的 0，比承认“没测出来”更危险。
+ * @param {{ok?: boolean, reason?: string, count?: number, clientTotal?: number|null,
+ *   pages?: number, truncated?: boolean, sampleNets?: string[]}} rawRat
+ */
+function normalizeRatlineResult(rawRat) {
+  const raw = rawRat && typeof rawRat === 'object' ? rawRat : {};
+  const base = {
+    method: 'PCB_Document.getRatlines',
+    count: typeof raw.count === 'number' ? raw.count : null,
+    clientTotal: typeof raw.clientTotal === 'number' ? raw.clientTotal : null,
+    pages: typeof raw.pages === 'number' ? raw.pages : null,
+    truncated: !!raw.truncated,
+    sampleNets: Array.isArray(raw.sampleNets) ? raw.sampleNets : [],
+  };
+  if (raw.ok !== true) {
+    return { ...base, available: false, reason: raw.reason || '未执行飞线计数' };
+  }
+  if (base.truncated) {
+    return {
+      ...base,
+      available: false,
+      reason: `分页达到上限（${base.pages === null ? '?' : base.pages} 页），计数不完整`,
+    };
+  }
+  if (base.count === null) {
+    return { ...base, available: false, reason: '飞线计数缺失' };
+  }
+  if (base.clientTotal !== null && base.clientTotal !== base.count) {
+    return {
+      ...base,
+      available: false,
+      reason: `分页累加 ${base.count} 条与客户端 total ${base.clientTotal} 条不一致（可能未算完）`,
+    };
+  }
+  return { ...base, available: true, reason: null };
+}
+
 // ---------------------------------------------------------------------------
 // 对外接口
 // ---------------------------------------------------------------------------
@@ -764,17 +843,7 @@ async function verify(opts = {}) {
   // PCB DRC + 残留飞线
   const rawPcb = raw.pcb || { ok: false, reason: 'PCB 未读取' };
   const rawRat = raw.ratlines || { ok: false, reason: '飞线未计数' };
-  const ratlines = rawRat.ok === true
-    ? {
-        available: true,
-        count: rawRat.count || 0,
-        pages: rawRat.pages || 0,
-        truncated: !!rawRat.truncated,
-        clientTotal: rawRat.clientTotal === undefined ? null : rawRat.clientTotal,
-        sampleNets: rawRat.sampleNets || [],
-        method: 'PCB_Document.getRatlines',
-      }
-    : { available: false, reason: rawRat.reason || '未执行飞线计数', method: 'PCB_Document.getRatlines' };
+  const ratlines = normalizeRatlineResult(rawRat);
   let drc;
   if (rawPcb.ok !== true) {
     drc = { available: false, reason: rawPcb.reason || '工程内没有 PCB', ratlines };
@@ -858,9 +927,11 @@ module.exports = {
   parseNetlistText,
   compareNetlists,
   normalizeBeforeNetlist,
+  normalizeRatlineResult,
   readBeforeBom,
   decodeSessionBom,
   GEOM_TYPES,
   RATLINE_PAGE_LIMIT,
   RATLINE_MAX_PAGES,
+  RATLINE_ACTIVE_WAIT_MS,
 };

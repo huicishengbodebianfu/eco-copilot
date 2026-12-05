@@ -23,6 +23,19 @@ function text(value, fallback = DASH) {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
 }
 
+/**
+ * 飞线两个计数都摆出来：分页累加值（实际读到的条目数）与客户端 `page.total`。
+ * 两者不一致时 `ratlines.available` 已被 verify 降级为 false，这里负责让报告
+ * 仍然能看出“差多少”，而不是只回显一句原因。
+ */
+function ratlineNumbers(ratlines) {
+  const source = ratlines && typeof ratlines === 'object' ? ratlines : {};
+  const parts = [];
+  if (typeof source.count === 'number') parts.push(`分页累加 ${num(source.count)} 条`);
+  if (typeof source.clientTotal === 'number') parts.push(`客户端 total ${num(source.clientTotal)} 条`);
+  return parts.join(' / ');
+}
+
 function ercStatus(erc) {
   if (!erc || erc.available !== true) return '未验证';
   const counts = erc.counts || {};
@@ -169,7 +182,7 @@ function renderEcoReport(v) {
   lines.push(
     `| 原理图 ERC | ${ercStatus(erc)} | ${
       erc.available === true
-        ? `fatalError ${num(counts.fatalError)} / error ${num(counts.error)} / warn ${num(counts.warn)}（严格门禁 ${ercStatus(erc) === '通过' ? '通过' : '不通过'}: warning 也计入）`
+        ? `fatalError ${num(counts.fatalError)} / error ${num(counts.error)} / warn ${num(counts.warn)}（门禁仅计 fatalError/error，warn 仅展示）`
         : text(erc.reason, '未执行')
     } |`,
   );
@@ -183,8 +196,12 @@ function renderEcoReport(v) {
   lines.push(
     `| 残留飞线 | ${ratlineStatus(ratlines)} | ${
       ratlines.available === true
-        ? `实测 ${num(ratlines.count)} 条（分页 ${num(ratlines.pages)} 次${ratlines.truncated ? '，已达分页上限' : ''}）`
-        : text(ratlines.reason, '未执行飞线计数')
+        ? `实测 ${num(ratlines.count)} 条（分页 ${num(ratlines.pages)} 次${ratlines.truncated ? '，已达分页上限' : ''}）${
+            typeof ratlines.clientTotal === 'number' ? `；客户端 total ${num(ratlines.clientTotal)} 条` : ''
+          }`
+        : `${text(ratlines.reason, '未执行飞线计数')}${
+            ratlineNumbers(ratlines) ? `（${ratlineNumbers(ratlines)}）` : ''
+          }`
     } |`,
   );
   lines.push(
@@ -269,7 +286,11 @@ function renderEcoReport(v) {
     lines.push(`- 未验证：${text(drc.reason, '未执行')}`);
   }
   lines.push('');
-  lines.push(`- 残留飞线：${ratlines.available === true ? `实测 ${num(ratlines.count)} 条` : `未验证（${text(ratlines.reason, '未执行')}）`}`);
+  lines.push(
+    `- 残留飞线：${
+      ratlines.available === true ? `实测 ${num(ratlines.count)} 条` : `未验证（${text(ratlines.reason, '未执行')}）`
+    }${ratlineNumbers(ratlines) ? `（${ratlineNumbers(ratlines)}）` : ''}`,
+  );
   lines.push('');
 
   lines.push('### 网表逐脚 diff');

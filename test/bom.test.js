@@ -12,7 +12,7 @@ const path = require('node:path');
 
 const { parseBom, diffBom } = require('../src/verify/bom');
 const { renderEcoReport } = require('../src/eco/report');
-const { verify, captureBefore, compareNetlists } = require('../src/verify/verify');
+const { verify, captureBefore, compareNetlists, normalizeRatlineResult } = require('../src/verify/verify');
 const { detectCli, doctor, run, openProject, closeSession } = require('../src/client/cli');
 const { snapshot } = require('../src/snapshot');
 const { readIdentity } = require('../src/model/project');
@@ -226,6 +226,90 @@ test('renderEcoReport 汇总失败项、残留飞线实测值与 DRC 类别', ()
 
 
 // ---------------------------------------------------------------------------
+// 复审 Important 1：ERC 总览括注必须与门禁口径一致
+// ---------------------------------------------------------------------------
+
+test('ERC 总览括注与门禁口径一致：warn 不计入，仅展示', () => {
+  const v = goodVerification({
+    erc: {
+      available: true,
+      counts: { fatalError: 0, error: 0, warn: 5, total: 5 },
+      items: [{ type: 'warn', rule: 'CHECKFLOATPIN' }],
+    },
+  });
+  const md = renderEcoReport(v);
+  const ercLine = md.split('\n').find((line) => line.startsWith('| 原理图 ERC |'));
+  assert.ok(ercLine, '报告必须有 ERC 总览行');
+  assert.match(ercLine, /通过/, '0 error / 5 warn 的门禁结论是“通过”');
+  assert.match(ercLine, /仅计 fatalError\/error/);
+  assert.match(ercLine, /warn 仅展示/);
+  assert.ok(!md.includes('warning 也计入'), '旧括注必须消失，否则与门禁自相矛盾');
+});
+
+// ---------------------------------------------------------------------------
+// 复审 Important 2：飞线“实测值”的完整性守卫（纯逻辑打桩）
+// ---------------------------------------------------------------------------
+
+test('飞线完整性守门：分页累加与客户端 total 不一致时降级为未验证', () => {
+  const mismatch = normalizeRatlineResult({ ok: true, count: 0, clientTotal: 5, pages: 1, truncated: false });
+  assert.equal(mismatch.available, false, '可能没算完的 0 不能当作实测通过');
+  assert.match(mismatch.reason, /分页累加 0 条/);
+  assert.match(mismatch.reason, /客户端 total 5 条/);
+  assert.equal(mismatch.count, 0);
+  assert.equal(mismatch.clientTotal, 5);
+
+  const consistent = normalizeRatlineResult({ ok: true, count: 5, clientTotal: 5, pages: 2, truncated: false });
+  assert.equal(consistent.available, true);
+  assert.equal(consistent.count, 5);
+  assert.equal(consistent.clientTotal, 5);
+
+  const truncated = normalizeRatlineResult({ ok: true, count: 200, clientTotal: 400, pages: 200, truncated: true });
+  assert.equal(truncated.available, false);
+  assert.match(truncated.reason, /分页.*上限/);
+
+  const notActive = normalizeRatlineResult({
+    ok: false,
+    reason: '飞线计算未在 15000ms 内进入 active（当前 inactive），计数不可信',
+  });
+  assert.equal(notActive.available, false);
+  assert.match(notActive.reason, /active/);
+});
+
+test('报告同时写出飞线的分页累加值与客户端 total，且不写“通过”', () => {
+  const md = renderEcoReport(
+    goodVerification({
+      drc: {
+        available: true,
+        categories: 0,
+        total: 0,
+        byType: {},
+        items: [],
+        ratlines: {
+          available: false,
+          count: 3,
+          clientTotal: 5,
+          pages: 2,
+          truncated: false,
+          // 故意不把数字写进 reason：要求报告自己把两个数摆出来，而不是只回显原因。
+          reason: '飞线计数不完整',
+        },
+      },
+    }),
+  );
+  const lines = md.split('\n').filter((line) => line.includes('残留飞线'));
+  assert.ok(lines.length > 0);
+  const section = lines.join('\n');
+  assert.ok(section.includes('3'), section);
+  assert.ok(section.includes('5'), section);
+  assert.match(section, /分页累加 3 条/, section);
+  assert.match(section, /客户端 total 5 条/, section);
+  assert.ok(section.includes('未验证'));
+  assert.ok(
+    lines.every((line) => !line.includes('通过')),
+    section,
+  );
+});
+// ---------------------------------------------------------------------------
 // 网表逐脚 diff（纯逻辑）
 // ---------------------------------------------------------------------------
 
@@ -266,14 +350,18 @@ test('网表不可用时 available:false，原因同时写明改前/改后', () 
 });
 
 // ---------------------------------------------------------------------------
-// 真会话复验（客户端不可用才 skip；必须在 os.tmpdir() 的 fixture 拷贝上跑）
+// 真会话复验（opt-in；必须在 os.tmpdir() 的 fixture 拷贝上跑）
+//
+// 共享客户端很容易被“用户开着的 EDA 窗口”或并行的其它客户端测试拖到 invoke 排队。
+// 复审 Important 3 裁决：默认 skip，只有显式设置 ECO_VERIFY_REAL=1 才跑这条慢用例；
+// 这样 npm test 在正常使用场景（开着 EDA 看作品）也不会挂 5 分钟或变红。
 // ---------------------------------------------------------------------------
 
-// 共享客户端串行化：全套测试并行时其它测试文件也在开 lceda-pro 会话。
-// 本机 4 核，多个客户端同时跑会让彼此的 invoke 排队超过各自预算（实测 model/execute
-// 的 90s 预算被并发拖爆）。本用例在开自己的会话前先等其它会话关闭（最多 5 分钟；
-// 等不到也继续，最终是否可用由 doctor 与真实调用决定，这里只降低互相拖垮的概率）。
-async function waitForIdleClient(timeoutMs = 300000) {
+const REAL_SESSION_ENABLED = process.env.ECO_VERIFY_REAL === '1';
+
+// 只等**本仓库 CLI 开的**会话（origin==='cli'），不等用户可见窗口；
+// 上限 60s：等到就错峰跑，等不到也继续（最终是否可用由 doctor 与真实调用决定）。
+async function waitForIdleCliClient(timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let sessions = [];
@@ -283,12 +371,21 @@ async function waitForIdleClient(timeoutMs = 300000) {
     } catch {
       return false; // 查不到会话表就放弃协调，不影响用例本身
     }
-    if (!sessions.some((session) => session && session.status !== 'closed')) return true;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const busyCli = sessions.filter(
+      (session) => session && session.status !== 'closed' && session.origin === 'cli',
+    );
+    if (busyCli.length === 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   return false;
 }
 test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', async (t) => {
+  if (!REAL_SESSION_ENABLED) {
+    t.skip(
+      '真会话用例默认 skip：共享客户端可能被用户可见窗口或并行用例占用；设置 ECO_VERIFY_REAL=1 启用（见 task-6-report.md）',
+    );
+    return;
+  }
   let env = null;
   try {
     env = await detectCli();
@@ -311,7 +408,7 @@ test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', as
   }
 
   // 与其它测试文件的真会话错峰，避免把共享客户端压到 invoke 排队超时。
-  await waitForIdleClient();
+  await waitForIdleCliClient();
 
   const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'eco-verify-test-'));
   const copy = path.join(tmp, 'board');
@@ -376,4 +473,3 @@ test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', as
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
-
