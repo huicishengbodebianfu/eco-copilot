@@ -1,0 +1,3 @@
+
+{"ok":true,"value":{"title":"修改文档源码","visibility":"beta","params":[{"name":"source","type":"string","description":"文档源码","required":true}],"returns":{"type":"boolean","description":"是否修改成功，如果输入的文档源码格式错误，将返回 `false` 的结果"},"example":"```javascript\n// 1. 读取当前文档源码\nconst source = await eda.sys_FileManager.getDocumentSource();\n\n// 2. 把源码原样写回文档（源码格式合法，返回 true 表示修改成功）\nconst modified = await eda.sys_FileManager.setDocumentSource(source);\n\n// 3. 输出修改结果\nconsole.log('修改结果：', modified);\n```","isAsync":true},"logs":[],"durationMs":1526}
+

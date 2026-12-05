@@ -1,0 +1,4 @@
+{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"ae038fff0b42ee51","client":"0123456789abcdef"}|
+{"type":"META","ticket":2,"id":"META"}||{"title":"T1"}|
+{"type":"ATTR","ticket":3,"id":"deadbeefdeadbeef"}||{"key":"NET","value":"GND","parentId":"nosuchid"}|
+{"type":"WIRE","ticket":4,"id":"1111111111111111"}||{"lineGroup":"2222222222222222"}|

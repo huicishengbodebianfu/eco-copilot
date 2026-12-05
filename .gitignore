@@ -1,0 +1,7 @@
+# 参考资料与一次性产物（不进参赛仓库）
+_ref/
+_spike/
+_setup/
+node_modules/
+.tmp/
+.superpowers/

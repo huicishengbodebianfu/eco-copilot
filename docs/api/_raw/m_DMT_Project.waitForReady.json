@@ -1,0 +1,3 @@
+
+{"ok":true,"value":{"title":"等待工程就绪","remarks":"阻塞等待目标工程数据加载完成，且工程树（左侧树）数据构建完成（不含界面渲染），避免误判「工程为空」；\n\n工程树刷新为异步过程；创建、修改、删除、复制或移动文档后读取得到旧数据时，应调用本接口等待工程树就绪后重试\n\n接口不可用时按工程数据就绪返回；超过 `timeoutMs` 仍未就绪，或显式指定的工程不再是当前工程时返回 `false`\n\n未指定 `projectUuid` 时以当前工程为准，工程切换过程中应显式传入目标工程 UUID","visibility":"beta","recommendedFor":[{"role":"cli","note":"工程树相关读写得到旧数据时，先等待本接口再重试\n\nADD since EDA v4.1.79"}],"params":[{"name":"projectUuid","type":"string","description":"工程 UUID 或客户端工程文件路径，如若不指定，则默认为当前工程","required":false},{"name":"timeoutMs","type":"number","description":"最长等待时间（毫秒），缺省为 60000","required":false}],"returns":{"type":"boolean","description":"工程是否已在超时前就绪"},"isAsync":true},"logs":[],"durationMs":2182}
+
