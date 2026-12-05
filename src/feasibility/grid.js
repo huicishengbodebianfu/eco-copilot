@@ -8,8 +8,10 @@
  * 不走二维数组、也不用 Set —— 保证同一输入逐字节可复现（无随机、无时间依赖）。
  *
  * 语义要点：
- * - blockRect 按闭区间处理，并把上下界各自向外取整到覆盖该点的格；
- *   宽或高为 0 时，上下界落在同一格索引上，因此仍然会挡住那一列/那一行。
+ * - blockRect 按闭区间处理：两端点各自取所在格，再夹紧到 [0, NX-1]。
+ *   宽或高为 0 时两端落同格，因此仍会挡住那一列/那一行；
+ *   落在 maxX / maxY 上的点状标记归入末格，不会被丢弃（与 cellOf 的认定一致）。
+ * - 完全位于板框之外的图形在入口处早退，绝不会把边缘格误挡。
  * - isBlocked 对板外坐标（超出 [minX,maxX]×[minY,maxY]）一律返回 true。
  * - cellOf / toWorld 互逆：toWorld 返回格中心，因此往返误差不超过 step/2。
  */
@@ -36,7 +38,7 @@ class Grid {
     this.obstacles = new Uint8Array(this.NX * this.NY);
   }
 
-  // ---- 内部工具：世界坐标 → 未裁剪的格索引（可能越界） ----
+  // ---- 内部工具 ----
 
   _rawCellX(x) {
     return Math.floor((x - this.minX) / this.step);
@@ -72,21 +74,18 @@ class Grid {
     const loY = Math.min(y0, y1);
     const hiY = Math.max(y0, y1);
 
-    // 闭区间：两端点所在格都要覆盖。零宽/零高时上下界相同，
-    // 因此仍然会覆盖一整列/一整行，不会退化成"一个格都不挡"。
-    const rawCx0 = this._rawCellX(loX);
-    const rawCx1 = this._rawCellX(hiX);
-    const rawCy0 = this._rawCellY(loY);
-    const rawCy1 = this._rawCellY(hiY);
-
-    // 只与栅格实际范围求交，避免把完全位于板外的矩形"裁剪"到边缘格上。
-    const xStart = Math.max(0, rawCx0);
-    const xEnd = Math.min(this.NX - 1, rawCx1);
-    const yStart = Math.max(0, rawCy0);
-    const yEnd = Math.min(this.NY - 1, rawCy1);
-    if (xStart > xEnd || yStart > yEnd) {
-      return this; // 与栅格无交集
+    // 完全在板框之外：一格都不挡（避免把外面的图形裁到边缘格上）。
+    if (hiX < this.minX || loX > this.maxX || hiY < this.minY || loY > this.maxY) {
+      return this;
     }
+
+    // 闭区间：两端点各自取所在格，再夹紧到栅格内。
+    // 零宽/零高时两端得到同一索引，循环仍然执行一次，不会退化成"一个格都不挡"。
+    // 夹紧同时保证落在 maxX/maxY 上的点归入末格（floor 会给出 NX，必须夹回 NX-1）。
+    const xStart = this._clampCellX(this._rawCellX(loX));
+    const xEnd = this._clampCellX(this._rawCellX(hiX));
+    const yStart = this._clampCellY(this._rawCellY(loY));
+    const yEnd = this._clampCellY(this._rawCellY(hiY));
 
     for (let cy = yStart; cy <= yEnd; cy += 1) {
       for (let cx = xStart; cx <= xEnd; cx += 1) {
@@ -97,20 +96,53 @@ class Grid {
   }
 
   /**
-   * 沿线段小步长采样，按 halfWidth + step 膨胀后标记障碍。
-   * 原地修改，返回 this。
+   * 标记"线段 + 两端半圆"（capsule）覆盖的所有格。
+   * 对 capsule 包围盒只扫一遍，逐格用格中心到线段的距离判定，半径取 halfWidth + step。
+   * 半径恒 >= step，而格中心到穿过该格的线段的距离不会超过 halfStep*sqrt(2) < step，
+   * 因此线段经过的格不会被漏掉。原地修改，返回 this。
    */
   blockSegment(x1, y1, x2, y2, halfWidth) {
     const radius = Math.max(0, halfWidth) + this.step;
+    const r2 = radius * radius;
+
+    const loX = Math.min(x1, x2) - radius;
+    const hiX = Math.max(x1, x2) + radius;
+    const loY = Math.min(y1, y2) - radius;
+    const hiY = Math.max(y1, y2) + radius;
+
+    // 整个 capsule 都在板框之外：一格都不挡。
+    if (hiX < this.minX || loX > this.maxX || hiY < this.minY || loY > this.maxY) {
+      return this;
+    }
+
+    const xStart = this._clampCellX(this._rawCellX(loX));
+    const xEnd = this._clampCellX(this._rawCellX(hiX));
+    const yStart = this._clampCellY(this._rawCellY(loY));
+    const yEnd = this._clampCellY(this._rawCellY(hiY));
+
     const dx = x2 - x1;
     const dy = y2 - y1;
-    const length = Math.hypot(dx, dy);
+    const len2 = dx * dx + dy * dy;
 
-    // 采样间距不超过半格，避免出现漏格；退化线段也要采样一次。
-    const samples = Math.max(1, Math.ceil(length / (this.step / 2)));
-    for (let i = 0; i <= samples; i += 1) {
-      const t = i / samples;
-      this.blockCircle(x1 + dx * t, y1 + dy * t, radius);
+    for (let cy = yStart; cy <= yEnd; cy += 1) {
+      const wy = this.minY + (cy + 0.5) * this.step;
+      for (let cx = xStart; cx <= xEnd; cx += 1) {
+        const wx = this.minX + (cx + 0.5) * this.step;
+
+        // 格中心在线段上的投影参数，夹紧到 [0,1] 后得到线段上最近点。
+        let t = 0;
+        if (len2 > 0) {
+          t = ((wx - x1) * dx + (wy - y1) * dy) / len2;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+        }
+
+        const px = wx - (x1 + dx * t);
+        const py = wy - (y1 + dy * t);
+        if (px * px + py * py <= r2) {
+          this._mark(cx, cy);
+        }
+      }
     }
     return this;
   }
@@ -122,13 +154,21 @@ class Grid {
   blockCircle(x, y, r) {
     const radius = Math.max(0, r);
 
-    const xStart = Math.max(0, this._rawCellX(x - radius));
-    const xEnd = Math.min(this.NX - 1, this._rawCellX(x + radius));
-    const yStart = Math.max(0, this._rawCellY(y - radius));
-    const yEnd = Math.min(this.NY - 1, this._rawCellY(y + radius));
-    if (xStart > xEnd || yStart > yEnd) {
+    // 完全在板框之外：一格都不挡。
+    if (
+      x + radius < this.minX ||
+      x - radius > this.maxX ||
+      y + radius < this.minY ||
+      y - radius > this.maxY
+    ) {
       return this;
     }
+
+    // 两端都夹紧到栅格内：圆心恰在 maxX/maxY 上（r=0）时归入末格，不会被丢弃。
+    const xStart = this._clampCellX(this._rawCellX(x - radius));
+    const xEnd = this._clampCellX(this._rawCellX(x + radius));
+    const yStart = this._clampCellY(this._rawCellY(y - radius));
+    const yEnd = this._clampCellY(this._rawCellY(y + radius));
 
     const r2 = radius * radius;
     for (let cy = yStart; cy <= yEnd; cy += 1) {

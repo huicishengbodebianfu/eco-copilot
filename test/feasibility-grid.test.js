@@ -10,6 +10,14 @@ function makeGrid() {
   return new Grid({ minX: 0, minY: 0, maxX: 100, maxY: 100, step: 10 });
 }
 
+function countMarked(grid) {
+  let marked = 0;
+  for (const v of grid.obstacles) {
+    if (v === 1) marked += 1;
+  }
+  return marked;
+}
+
 test('1. 单位：坐标与步长都是 mil，格宽等于 step', () => {
   const grid = new Grid({ minX: 0, minY: 0, maxX: 1000, maxY: 1000, step: 100 });
 
@@ -43,20 +51,20 @@ test('2. 闭区间：blockRect 边界命中，按 step 取整覆盖所有相交�
   assert.strictEqual(grid.isBlocked(5, 50), false);
 });
 
-test('3. 零宽矩形必须照样挡格，且只挡那一列', () => {
+test('3. 零宽矩形必须照样挡格：整列被挡、相邻列整列不挡', () => {
   const grid = makeGrid();
   grid.blockRect(50, 0, 50, 100);
 
-  // x=50 那一列整列被挡。
-  assert.strictEqual(grid.isBlocked(50, 0), true);
-  assert.strictEqual(grid.isBlocked(50, 50), true);
-  assert.strictEqual(grid.isBlocked(50, 100), true);
-  assert.strictEqual(grid.isBlocked(55, 50), true); // 同一格 [50,60)
-
-  // 相邻两列（x<50 与 x>=60）都没被挡。
-  assert.strictEqual(grid.isBlocked(40, 50), false);
-  assert.strictEqual(grid.isBlocked(49.9, 50), false);
-  assert.strictEqual(grid.isBlocked(60, 50), false);
+  // 逐行遍历**整列**，而不是抽查 0/50/100 三行：
+  // 否则"只标记了落点所在的几行"这种退化实现同样能通过。
+  for (let cy = 0; cy < grid.NY; cy += 1) {
+    const [, wy] = grid.toWorld(0, cy);
+    assert.strictEqual(grid.isBlocked(50, wy), true, `y=${wy} 应被挡（闭区间整列）`);
+    assert.strictEqual(grid.isBlocked(55, wy), true, `y=${wy} 同一格 [50,60) 应被挡`);
+    assert.strictEqual(grid.isBlocked(40, wy), false, `y=${wy} 左邻列不应被挡`);
+    assert.strictEqual(grid.isBlocked(49.9, wy), false, `y=${wy} 左邻列边界不应被挡`);
+    assert.strictEqual(grid.isBlocked(60, wy), false, `y=${wy} 右邻列不应被挡`);
+  }
 });
 
 test('4. 零高矩形必须照样挡格，且只挡那一行', () => {
@@ -84,6 +92,21 @@ test('5. blockSegment：线段附近被挡，远离处未被挡', () => {
   assert.strictEqual(grid.isBlocked(50, 95), false);
   assert.strictEqual(grid.isBlocked(50, 5), false);
   assert.strictEqual(grid.isBlocked(50, 85), false);
+
+  // 整条线段上任意采样点都必须被挡（capsule 逐格扫描不得漏格）。
+  for (let i = 0; i <= 200; i += 1) {
+    const t = i / 200;
+    assert.strictEqual(grid.isBlocked(100 * t, 50), true, `线段上 x=${100 * t} 漏格`);
+  }
+
+  // 斜线同样不得漏格，且 halfWidth=0 时靠 step 膨胀仍然成立。
+  const diag = makeGrid();
+  diag.blockSegment(0, 0, 100, 100, 0);
+  for (let i = 0; i <= 200; i += 1) {
+    const t = i / 200;
+    const v = 100 * t;
+    assert.strictEqual(diag.isBlocked(v, v), true, `斜线上 (${v}, ${v}) 漏格`);
+  }
 });
 
 test('6. blockCircle：圆内被挡，圆外未被挡', () => {
@@ -166,4 +189,48 @@ test('10. 障碍存储在 Uint8Array 中，索引为 cy*NX+cx', () => {
   for (const v of grid.obstacles) {
     assert.ok(v === 0 || v === 1);
   }
+});
+
+test('11. 落在 maxX/maxY 上的点状标记必须保留（闭区间上界归入末格）', () => {
+  // 板框上界点：cellOf 认定它属于第 9 格，标记侧也必须认。
+  const rectPoint = makeGrid();
+  rectPoint.blockRect(100, 100, 100, 100);
+  assert.strictEqual(rectPoint.isBlocked(100, 100), true);
+  assert.strictEqual(countMarked(rectPoint), 1);
+  assert.deepStrictEqual(rectPoint.cellOf(100, 100), [9, 9]);
+  assert.strictEqual(rectPoint.obstacles[9 * rectPoint.NX + 9], 1);
+
+  // 右边界单点：x=maxX，y 居中。
+  const edgePoint = makeGrid();
+  edgePoint.blockRect(100, 50, 100, 50);
+  assert.strictEqual(edgePoint.isBlocked(100, 50), true);
+  assert.strictEqual(countMarked(edgePoint), 1);
+
+  // 圆半径 0 落在板框右上角：也必须挡住所在格。
+  const circlePoint = makeGrid();
+  circlePoint.blockCircle(100, 100, 0);
+  assert.strictEqual(circlePoint.isBlocked(100, 100), true);
+  assert.strictEqual(countMarked(circlePoint), 1);
+
+  // 下界 (minX,minY) 与上界行为对称。
+  const originPoint = makeGrid();
+  originPoint.blockRect(0, 0, 0, 0);
+  assert.strictEqual(originPoint.isBlocked(0, 0), true);
+  assert.strictEqual(countMarked(originPoint), 1);
+});
+
+test('12. 完全在板框之外的图形一格都不挡，贴边相交的仍要挡', () => {
+  const outside = makeGrid();
+  outside.blockRect(120, 20, 200, 80);
+  outside.blockRect(-200, -200, -120, -120);
+  outside.blockCircle(500, 500, 10);
+  outside.blockSegment(200, 0, 300, 100, 2);
+  assert.strictEqual(countMarked(outside), 0);
+
+  // 贴着板框、只有部分在板内的图形照常挡到边缘末格。
+  const touchRight = makeGrid();
+  touchRight.blockRect(100, 20, 140, 80);
+  assert.strictEqual(touchRight.isBlocked(100, 50), true);
+  assert.strictEqual(touchRight.isBlocked(85, 50), false); // 倒数第二列不涉及
+  assert.strictEqual(countMarked(touchRight), 7); // 仅第 9 列（[90,100)）的第 2..8 行
 });
