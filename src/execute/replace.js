@@ -272,6 +272,30 @@ if (!replaced || replaced.ok !== true) {
 // Source 写是强制异步落盘的：算磁盘语义哈希之前必须等到队列排空。
 const persist = await waitPersist(identity.projectId);
 
+// 落盘与画布重建是两条独立链路（官方 remarks）：不等到文档一致就读回，
+// 可能拿到替换前的旧几何，从而把"真位移"误报成 needsRepair:false。
+let barrier;
+try {
+  barrier = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+} catch (e) {
+  return {
+    ok: false,
+    stage: 'canvas-consistency',
+    code: 'CANVAS_NOT_CONSISTENT',
+    message: '画布一致性等待异常：' + String((e && e.message) || e),
+    persist: persist,
+  };
+}
+if (!barrier || barrier.ok !== true) {
+  return {
+    ok: false,
+    stage: 'canvas-consistency',
+    code: 'CANVAS_NOT_CONSISTENT',
+    message: '画布一致性未收敛（timeout=' + !!(barrier && barrier.timeout) + '，details=' + JSON.stringify((barrier && barrier.details) || null) + '）',
+    persist: persist,
+  };
+}
+
 // ④ 重读身份：primitiveId / designator 必须原样保留。
 const afterComponent = await readComponent(args.primitiveId);
 if (!afterComponent.ok) {
@@ -459,6 +483,46 @@ function postWriteFailure(code, message, detail) {
   return err;
 }
 
+// 复审理据：`replace` 只是写调用的入口，`read-after` / `pins-after` /
+// `canvas-consistency` 都发生在 replace **之后**，绝不能落进"写入前失败"的兜底
+// （那会把 after 伪造成 before、让调用方误判"文件没变、无需回滚"）。
+const POST_WRITE_STAGES = ['replace', 'read-after', 'pins-after', 'canvas-consistency'];
+
+/**
+ * 会话内失败结果 → 对外错误。写后阶段一律实算 after 并保留 stage；
+ * 只有 `replace` 阶段受上游"拒绝即零改动"保证，其余写后阶段强制标记回滚。
+ * 导出以便离线回归（不碰客户端）。
+ * @param {{ok: boolean, stage?: string, code?: string, message?: string, persist?: object, afterComponent?: object}} raw
+ * @param {{before: string, hashFn: (sheetFile: string) => string, sheetFile: string}} context
+ */
+function translateSessionFailure(raw, context) {
+  const before = context ? context.before : undefined;
+  const hashFn = context ? context.hashFn : undefined;
+  const sheetFile = context ? context.sheetFile : undefined;
+  const code = (raw && raw.code) || 'REPLACE_FAILED';
+  const message = (raw && raw.message) || '换件失败';
+  const stage = raw && raw.stage;
+
+  if (stage && POST_WRITE_STAGES.includes(stage)) {
+    const after = safeHash(hashFn, sheetFile);
+    const detail = { before, after, stage, upstreamCode: code };
+    if (raw.persist) detail.persist = raw.persist;
+    if (raw.afterComponent) detail.afterComponent = raw.afterComponent;
+    const err = postWriteFailure(code, message, detail);
+    if (stage !== 'replace') {
+      // 写已经成功：即使算不出哈希变化，也必须让调用方按快照回滚。
+      err.rollbackRequired = true;
+      if (!err.rollbackHint) {
+        err.rollbackHint = 'sch_Document 没有命令组事务；写已成功，请用替换前快照回滚图页文件';
+      }
+    }
+    return err;
+  }
+
+  // 写入前失败（read-before / pins-before / precheck-stale）：没有写，无需回滚信息。
+  return failure(code, message, { before, after: before, stage });
+}
+
 // ---------------------------------------------------------------------------
 // 对外接口
 // ---------------------------------------------------------------------------
@@ -573,15 +637,7 @@ async function guardedReplace(options) {
   }
 
   if (!raw || raw.ok !== true) {
-    const code = (raw && raw.code) || 'REPLACE_FAILED';
-    const message = (raw && raw.message) || '换件失败';
-    if (raw && raw.stage === 'replace') {
-      // REPLACE_REJECTED / DEVICE_NOT_FOUND：上游保证"完全不产生任何改动"，但仍复核磁盘再抛。
-      const after = safeHash(hashFn, sheetFile);
-      throw postWriteFailure(code, message, { before, after, upstreamCode: code });
-    }
-    // 写入前的失败（read-before / pins-before / precheck-stale）：没有写，无需回滚信息。
-    throw failure(code, message, { before, after: before, stage: raw && raw.stage });
+    throw translateSessionFailure(raw, { before, hashFn, sheetFile });
   }
 
   // ⑥ 写入后语义哈希（会话内已等落盘，磁盘可信）。
@@ -666,7 +722,14 @@ async function remapNets(sessionId, identity, updates) {
       'remapNets',
     );
   } catch (e) {
-    throw failure('NET_REMAP_FAILED', `网络重映射调用在会话内失败：${e.message}`, { cause: e });
+    // 传输层失败时无法知道会话内已经写过几条网络标签：保守标记"可能已部分写入"。
+    const err = failure('NET_REMAP_FAILED', `网络重映射调用在会话内失败（可能已部分写入）：${e.message}`, {
+      cause: e,
+      appliedUnknown: true,
+      rollbackRequired: true,
+    });
+    err.rollbackHint = 'sch_Document 没有命令组事务；传输失败无法确认哪些网络标签已写入，请按改前快照回滚';
+    throw err;
   }
   if (!raw || raw.ok !== true) {
     throw failure('NET_REMAP_FAILED', (raw && raw.message) || '网络重映射失败');
@@ -692,7 +755,9 @@ async function remapNets(sessionId, identity, updates) {
   if (!raw.persist || raw.persist.ok !== true) {
     throw failure('NET_REMAP_FAILED', `网络标签已改但落盘未完成（${(raw.persist && raw.persist.code) || 'PERSIST_FAILED'}），无法确认结果`, {
       applied: normalized.map((item) => item.primitiveId),
-      rollbackRequired: false,
+      appliedUnknown: true,
+      // 与 guardedReplace 对"写已进队列但未落盘"的结论保持一致：必须按快照回滚。
+      rollbackRequired: true,
     });
   }
 }
@@ -734,6 +799,7 @@ module.exports = {
   remapNets,
   syncPcb,
   readTargetPinNumbers,
+  translateSessionFailure,
   COMMAND_GROUP_SUPPORT,
   INVOKE_TIMEOUT_MS,
 };

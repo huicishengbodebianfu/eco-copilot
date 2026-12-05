@@ -16,7 +16,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const { assertPinSetCompatible, checkPinDisplacement } = require('../src/execute/compat');
-const { guardedReplace, remapNets, syncPcb, readTargetPinNumbers } = require('../src/execute/replace');
+const {
+  guardedReplace,
+  remapNets,
+  syncPcb,
+  readTargetPinNumbers,
+  translateSessionFailure,
+} = require('../src/execute/replace');
 const { detectCli, doctor, openProject, closeSession, invoke } = require('../src/client/cli');
 const { readIdentity, readComponent } = require('../src/model/project');
 const { semanticHashOfFile } = require('../src/snapshot');
@@ -119,6 +125,116 @@ async function openSessionReady(project) {
 
 function sheetSemanticHash(project) {
   return semanticHashOfFile(fs.readFileSync(project.sheetFile, 'utf8'));
+}
+
+// --- 造"引脚真的移动了"的目标器件（只在临时拷贝上做） ------------------------
+// replace 的容差会拒绝相对坐标偏差 >5% 的符号，所以采用"全部引脚整体平移 0.5"：
+// 相对几何不变（能通过容差），替换后绝对坐标确实变了（位移检测应当命中）。
+function parseRecordLine(line) {
+  const text = line.endsWith('\r') ? line.slice(0, -1) : line;
+  if (!text.endsWith('|')) return null;
+  const body = text.slice(0, -1);
+  const sep = body.indexOf('||');
+  if (sep < 0) return null;
+  try {
+    const shell = JSON.parse(body.slice(0, sep));
+    const rawPayload = body.slice(sep + 2);
+    return { shell, payload: rawPayload === '' ? null : JSON.parse(rawPayload) };
+  } catch {
+    return null;
+  }
+}
+
+function serializeRecord(shell, payload) {
+  return JSON.stringify(shell) + '||' + JSON.stringify(payload) + '|';
+}
+
+function splitDocSegments(text) {
+  const segments = [];
+  let current = [];
+  for (const line of text.split('\n')) {
+    if (line === '') continue;
+    if (line.startsWith('{"type":"DOCHEAD"')) {
+      if (current.length) segments.push(current);
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length) segments.push(current);
+  return segments;
+}
+
+function findDocSegment(segments, docType, title) {
+  for (const segment of segments) {
+    const records = segment.map(parseRecordLine);
+    const head = records[0];
+    if (!head || !head.payload || head.payload.docType !== docType) continue;
+    const meta = records.find((record) => record && record.shell.type === 'META');
+    if (meta && meta.payload && meta.payload.title === title) return { records };
+  }
+  return null;
+}
+
+function appendShiftedDevice(project, options = {}) {
+  const baseSymbolTitle = options.baseSymbolTitle || 'MCU8B';
+  const baseDeviceTitle = options.baseDeviceTitle || 'MCU8B_SO8';
+  const symbolTitle = options.symbolTitle || 'MCU8_SHIFT';
+  const deviceName = options.deviceName || 'MCU8_SHIFT_SO8';
+  const deltaY = options.deltaY === undefined ? 0.5 : options.deltaY;
+
+  const text = fs.readFileSync(project.sheetFile, 'utf8');
+  const segments = splitDocSegments(text);
+  const symbolSeg = findDocSegment(segments, 'SYMBOL', baseSymbolTitle);
+  const deviceSeg = findDocSegment(segments, 'DEVICE', baseDeviceTitle);
+  if (!symbolSeg || !deviceSeg) throw new Error('SHIFT_DEVICE_SETUP_FAILED: 找不到基准符号/器件文档');
+
+  const newSymbolUuid = crypto.randomBytes(8).toString('hex');
+  const newDeviceUuid = crypto.randomBytes(8).toString('hex');
+  const now = String(Date.now());
+
+  const symbolLines = symbolSeg.records.map((record) => {
+    const copy = JSON.parse(JSON.stringify(record));
+    if (copy.shell.type === 'DOCHEAD') {
+      copy.payload.uuid = newSymbolUuid;
+      copy.payload.updateTime = Date.now();
+      copy.payload.version = now;
+    } else if (copy.shell.type === 'META') {
+      copy.payload.title = symbolTitle;
+      copy.payload.source = '';
+    } else if (copy.shell.type === 'PIN' && copy.payload) {
+      copy.payload.y += deltaY;
+    }
+    return serializeRecord(copy.shell, copy.payload);
+  });
+
+  const deviceLines = deviceSeg.records.map((record) => {
+    const copy = JSON.parse(JSON.stringify(record));
+    if (copy.shell.type === 'DOCHEAD') {
+      copy.payload.uuid = newDeviceUuid;
+      copy.payload.updateTime = Date.now();
+      copy.payload.version = now;
+    } else if (copy.shell.type === 'META') {
+      copy.payload.title = deviceName;
+      copy.payload.source = '';
+      const attrs = copy.payload.attributes || {};
+      attrs.Symbol = newSymbolUuid;
+      attrs.Name = deviceName;
+      attrs.SymbolName = JSON.stringify({ name: symbolTitle, uuid: newSymbolUuid, source: '' });
+      copy.payload.attributes = attrs;
+    }
+    return serializeRecord(copy.shell, copy.payload);
+  });
+
+  const appended = symbolLines.concat(deviceLines).join('\n') + '\n';
+  const next = (text.endsWith('\n') ? text : text + '\n') + appended;
+  // 记录流格式自检：除末尾空行外，每条记录都必须 `|` + LF 收尾。
+  const lines = next.split('\n').filter((line) => line !== '');
+  if (!lines.every((line) => line.endsWith('|'))) {
+    throw new Error('SHIFT_DEVICE_SETUP_FAILED: 追加后记录出现缺 | 的行');
+  }
+  fs.writeFileSync(project.sheetFile, next, 'utf8');
+  return { newSymbolUuid, newDeviceUuid, symbolTitle, deviceName, deltaY };
 }
 
 // 测试专用的一次性会话代码（只做"造前提 / 取 UUID"，不参与被测逻辑）。
@@ -287,6 +403,50 @@ test('位移脚号按引脚号自然序排序（2 在 10 之前）', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 纯逻辑：写后失败映射（Critical 1 回归）
+// ---------------------------------------------------------------------------
+
+test('写后失败映射：read-after / pins-after / canvas-consistency 必须实算 after 并保留 stage', () => {
+  const sheetFile = 'sch/S1/P1.esch2';
+  const hashFn = (file) => {
+    assert.equal(file, sheetFile);
+    return 'AFTER-HASH';
+  };
+  const context = { before: 'BEFORE-HASH', hashFn, sheetFile };
+  const cases = [
+    ['read-after', 'IDENTITY_LOST'],
+    ['pins-after', 'PIN_GEOMETRY_FAILED'],
+    ['canvas-consistency', 'CANVAS_NOT_CONSISTENT'],
+  ];
+  for (const [stage, code] of cases) {
+    const err = translateSessionFailure({ ok: false, stage, code, message: 'x' }, context);
+    assert.equal(err.code, code);
+    assert.equal(err.stage, stage);
+    assert.equal(err.before, 'BEFORE-HASH');
+    assert.equal(err.after, 'AFTER-HASH', `${stage} 的 after 必须实算，不能伪造成 before`);
+    assert.notEqual(err.after, err.before);
+    assert.equal(err.rollbackRequired, true, `${stage} 发生在写之后，必须要求快照回滚`);
+    assert.ok(err.rollbackHint);
+  }
+
+  // replace 阶段：上游 REPLACE_REJECTED 表示零改动；哈希未变时不应强制回滚。
+  const rejected = translateSessionFailure(
+    { ok: false, stage: 'replace', code: 'REPLACE_REJECTED', message: 'y' },
+    { before: 'SAME-HASH', hashFn: () => 'SAME-HASH', sheetFile },
+  );
+  assert.equal(rejected.after, 'SAME-HASH');
+  assert.equal(rejected.rollbackRequired, undefined);
+
+  // 写入前阶段：没有写，after 保持 before、无回滚要求。
+  const preWrite = translateSessionFailure(
+    { ok: false, stage: 'read-before', code: 'COMPONENT_READ_FAILED', message: 'z' },
+    context,
+  );
+  assert.equal(preWrite.after, 'BEFORE-HASH');
+  assert.equal(preWrite.rollbackRequired, undefined);
+});
+
+// ---------------------------------------------------------------------------
 // 真会话：换件 / 网络重映射 / PCB 同步
 // ---------------------------------------------------------------------------
 
@@ -325,6 +485,42 @@ test('真会话 guardedReplace：U1 MCU8_SO8 → MCU8B_SO8 保持身份，语义
 
     // replace 只改原理图；PCB 一个字节都不该动 —— 同步 PCB 是 syncPcb 的职责。
     assert.equal(hashFile(project.pcbFile), pcbHashBefore, 'replace 不应直接改动 PCB 文件');
+  } finally {
+    await closeSession(sessionId);
+    await delay(2000);
+  }
+});
+
+test('真会话 guardedReplace：目标器件引脚真实位移 → needsRepair:true 且列出移动脚号', { timeout: SESSION_TEST_TIMEOUT_MS }, async (t) => {
+  if (!(await clientReady())) return t.skip('嘉立创EDA 客户端不可用');
+  const project = makeTempProject();
+  // 在拷贝的 fixture 里追加一个"引脚整体 +0.5"的器件：相对几何不变（过得了 replace 容差），
+  // 绝对坐标确实变了 —— 用来证明写后读回的是新几何，而不是替换前缓存。
+  const created = appendShiftedDevice(project, { deltaY: 0.5 });
+  const opened = await openSessionReady(project);
+  const sessionId = opened.sessionId;
+  const identity = opened.identity;
+  try {
+    const u1 = await readComponent(sessionId, identity, 'U1');
+    const result = await guardedReplace({
+      sessionId,
+      identity,
+      primitiveId: u1.primitiveId,
+      fromPins: u1.pins,
+      libraryUuid: identity.projectId,
+      name: created.deviceName,
+      sheetFile: project.sheetFile,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.needsRepair, true, '引脚坐标真的变了，必须报告需要修线');
+    assert.deepEqual(result.movedPins, ['1', '2', '3', '4', '5', '6', '7', '8']);
+
+    const after = await readComponent(sessionId, identity, 'U1');
+    const beforePin1 = u1.pins.find((pin) => pin.pinNumber === '1');
+    const afterPin1 = after.pins.find((pin) => pin.pinNumber === '1');
+    // 位移量正好是符号里加的 0.5（若读到旧缓存，这里会是 0）。
+    assert.equal(afterPin1.y, beforePin1.y + 0.5);
   } finally {
     await closeSession(sessionId);
     await delay(2000);
