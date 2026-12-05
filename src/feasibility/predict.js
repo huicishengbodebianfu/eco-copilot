@@ -8,7 +8,9 @@
  * 因为 `NX = ceil((maxX-minX)/step)` 时末列的格心可能越过 maxX，直接读数组会把板外
  * 当成自由走廊而漏挡。
  *
- * 算法：每个网络按「已连通焊盘集合 ↔ 最近未连通焊盘」的贪心顺序逐段跑四邻域 A*。
+ * 算法：每个网络按「当前路径末点 → 最近未连通焊盘」的链式贪心逐段跑四邻域 A*。
+ * 输出是一条首尾相接的连续折线（链式预估，不是最小生成树；用于可行性判断与量级
+ * 估计，不用于直接布线）。
  * 代价用整数表示（步进 1 → 5，折向 0.6 → 3），f 值精确相等，优先级并列时再按
  * (cx, cy, dir) 做稳定次序比较。因此同一输入两次调用得到的 path / blockedAt 逐字节一致。
  *
@@ -40,6 +42,32 @@ const DEFAULT_STEP = 10;
 // 荒唐的 step，静默分配上百 MB 会表现为"程序卡死"，所以超限一律抛明确错误。
 const MAX_CELLS = 4000000;
 
+// A* scratch：按当前栅格尺寸一次性分配，之后每次搜索前 fill 重置复用。
+// 不这样做的话每段搜索都要重新分配 4 状态/格（≈52 B/格 + 1 B/格），
+// 护栏允许的 4e6 格板上单段就要 ~200 MB —— 护栏文案承诺的"避免上百 MB 静默分配"
+// 就只兑现给 Grid 了。复用后同一栅格上的多段/多网络预测不再反复分配。
+const scratch = {
+  cellCount: 0,
+  gScore: null,
+  parent: null,
+  closed: null,
+  cellState: null,
+  // 二叉堆用两个平行数组（状态号 / f 值），热路径不建对象；同样按"长度归零"复用。
+  heapStates: [],
+  heapFs: [],
+};
+
+function ensureScratch(cellCount) {
+  if (scratch.cellCount !== cellCount) {
+    scratch.cellCount = cellCount;
+    scratch.gScore = new Float64Array(cellCount * 4);
+    scratch.parent = new Int32Array(cellCount * 4);
+    scratch.closed = new Uint8Array(cellCount * 4);
+    scratch.cellState = new Uint8Array(cellCount);
+  }
+  return scratch;
+}
+
 // ---- 单段 A* ----
 
 function manhattan(ax, ay, bx, by) {
@@ -66,17 +94,25 @@ function findPath(grid, from, to) {
   }
 
   const cellCount = NX * NY;
-  const stateCount = cellCount * 4;
-  const gScore = new Float64Array(stateCount);
+  const shared = ensureScratch(cellCount);
+  const gScore = shared.gScore;
+  const parent = shared.parent;
+  const closed = shared.closed;
+  const cellState = shared.cellState;
+  const heapStates = shared.heapStates;
+  const heapFs = shared.heapFs;
+
+  // 复用前彻底重置：数组里不允许残留上一段搜索的状态。
   gScore.fill(Infinity);
-  const parent = new Int32Array(stateCount);
   parent.fill(-1);
-  const closed = new Uint8Array(stateCount);
+  closed.fill(0);
+  cellState.fill(0);
+  heapStates.length = 0;
+  heapFs.length = 0;
 
   // 格的可通行性缓存：0 未知 / 1 可通行 / 2 障碍。
   // 起点、终点格先按焊盘自身放行（焊盘已确认不在障碍上），这样末列格心越过 maxX
   // 的极小概率情形不会误报 BLOCKED。
-  const cellState = new Uint8Array(cellCount);
   cellState[sy * NX + sx] = 1;
   cellState[gy * NX + gx] = 1;
 
@@ -91,10 +127,6 @@ function findPath(grid, from, to) {
     cellState[idx] = blocked ? 2 : 1;
     return !blocked;
   }
-
-  // 二叉堆用两个平行数组（状态号 / f 值），热路径不建对象。
-  const heapStates = [];
-  const heapFs = [];
 
   function entryLess(i, j) {
     const fi = heapFs[i];
@@ -250,9 +282,12 @@ function appendSegmentPoints(points, grid, from, to, cells) {
     points.push([x, y]);
   }
 
-  // 首点必须是起点焊盘、末点必须是终点焊盘；中间的格心只作折线路径的拐点。
+  // 首点必须是起点焊盘、末点必须是终点焊盘。
+  // 只取"内部格心"（cells[1..len-2]）作拐点，不写首/末格的格心：焊盘所在格可能只
+  // 部分落在板内（末列格心越过 maxX），把它的格心写进 path 会产生一个板外点；
+  // 而"焊盘 → 相邻格心"的线段一定落在两个相邻可通行格的并集里（并集是矩形，凸）。
   pushUnique(from.x, from.y);
-  for (let i = 0; i < cells.length; i += 1) {
+  for (let i = 1; i < cells.length - 1; i += 1) {
     const world = grid.toWorld(cells[i][0], cells[i][1]);
     pushUnique(world[0], world[1]);
   }
@@ -275,42 +310,43 @@ function predictOneNet(grid, net) {
     }
   }
 
-  const connected = [0];
+  // 链式续布：每段都从"当前路径末点"（tip）出发，去找离它最近的未连通焊盘。
+  // 这样 path 是一条首尾相接的连续折线，消费端可以直接当折线渲染，不会出现
+  // "从远处已连通焊盘起笔"导致的穿墙跳线。
+  // 取舍：输出是链式预估，**不是最小生成树 / Steiner 树**，总长可能大于树形最优；
+  // 它用于判断可行性与量级，不用于直接布线。
+  let tip = 0;
   const remaining = [];
   for (let i = 1; i < pads.length; i += 1) remaining.push(i);
 
   const points = [];
 
   while (remaining.length > 0) {
-    // 已连通点集里最近的一对；并列时取索引更小者（遍历顺序固定），保证确定性。
-    let fromIdx = -1;
-    let toIdx = -1;
+    // 离 tip 最近的未连通焊盘；并列时取数组顺序更靠前者，保证确定性。
+    let bestPos = 0;
     let bestD2 = Infinity;
     for (let r = 0; r < remaining.length; r += 1) {
       const candidate = remaining[r];
-      for (let c = 0; c < connected.length; c += 1) {
-        const base = connected[c];
-        const dx = pads[candidate].x - pads[base].x;
-        const dy = pads[candidate].y - pads[base].y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < bestD2) {
-          bestD2 = d2;
-          fromIdx = base;
-          toIdx = candidate;
-        }
+      const dx = pads[candidate].x - pads[tip].x;
+      const dy = pads[candidate].y - pads[tip].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestPos = r;
       }
     }
 
-    const segment = findPath(grid, pads[fromIdx], pads[toIdx]);
+    const next = remaining[bestPos];
+    const segment = findPath(grid, pads[tip], pads[next]);
     // 优先级 3：起终点都可通行，但中间被隔断。
     if (!segment.cells) {
       return { name, ok: false, cause: 'NO_PATH', blockedAt: segment.blockedAt };
     }
 
-    appendSegmentPoints(points, grid, pads[fromIdx], pads[toIdx], segment.cells);
+    appendSegmentPoints(points, grid, pads[tip], pads[next], segment.cells);
 
-    connected.push(toIdx);
-    remaining.splice(remaining.indexOf(toIdx), 1);
+    tip = next;
+    remaining.splice(bestPos, 1);
   }
 
   return { name, ok: true, path: points };

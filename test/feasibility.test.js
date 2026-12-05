@@ -423,3 +423,76 @@ test('12. 荒唐的 step：超过格数上限时抛错，错误信息说明格�
     },
   );
 });
+
+// ---- 13. 多焊盘网络的 path 必须是连续折线 ----
+
+test('13. ≥3 焊盘网络：path 为连续折线，沿线每一点（含两端）都必须可通行', () => {
+  const grid = openGrid();
+  // 竖墙 x=300，y∈[0,800]，底部留缺口 → 左右两侧只能绕远路连通。
+  grid.blockRect(300, 0, 300, 800);
+
+  // 起点在右侧、第二个焊盘在左侧、第三个焊盘又在右侧：
+  // 若下一段从"任意已连通焊盘"出发（而不是从当前路径末点出发），
+  // 就会产生 T(100,150) → A(500,100) 的直线跳线，直接穿过 x=300 的墙。
+  const pads = [
+    { x: 500, y: 100 },
+    { x: 100, y: 150 },
+    { x: 900, y: 300 },
+  ];
+  const { perNet } = predictNets({ grid, nets: [{ name: 'TRI', pads }], maxNets: 10 });
+  const net = perNet[0];
+
+  assert.strictEqual(net.ok, true);
+  assert.deepStrictEqual(net.path[0], [500, 100], '首点必须是起点焊盘');
+  assert.deepStrictEqual(net.path[net.path.length - 1], [900, 300], '末点必须是终点焊盘');
+  assert.ok(net.path.length >= 2);
+
+  // 逐段线性采样（1 mil 粒度，含两端）：任何一点被挡都说明折线不可渲染。
+  for (let i = 1; i < net.path.length; i += 1) {
+    const [ax, ay] = net.path[i - 1];
+    const [bx, by] = net.path[i];
+    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay)));
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const x = ax + (bx - ax) * t;
+      const y = ay + (by - ay) * t;
+      assert.strictEqual(
+        grid.isBlocked(x, y),
+        false,
+        `path 第 ${i} 段 (${x.toFixed(1)}, ${y.toFixed(1)}) 落在障碍上，折线不可渲染`,
+      );
+    }
+  }
+});
+
+// ---- 14. isBlocked 与"直读障碍数组"的判别用例 ----
+
+test('14. 末列格心越过 maxX：只能靠 isBlocked 判板外，直读 obstacles 会漏挡', () => {
+  const grid = new Grid({ minX: 0, minY: 0, maxX: 1004, maxY: 1004, step: 10 });
+
+  assert.strictEqual(grid.NX, 101);
+  assert.deepStrictEqual(grid.toWorld(100, 50), [1005, 505]);
+  assert.strictEqual(grid.isBlocked(1005, 505), true, '末列格心已在板外');
+  // 关键：该格在障碍数组里仍是 0 —— 直读数组会把它当成自由走廊。
+  assert.strictEqual(grid.obstacles[50 * 101 + 100], 0);
+
+  // 只留末列（数组层面）：直读数组实现会沿末列找到通路，isBlocked 实现必须 NO_PATH。
+  grid.blockRect(0, 0, 999, 1004);
+  const walled = predictNets({
+    grid,
+    nets: [{ name: 'EDGE', pads: [{ x: 1002, y: 100 }, { x: 1002, y: 900 }] }],
+    maxNets: 10,
+  });
+  assert.strictEqual(walled.perNet[0].ok, false);
+  assert.strictEqual(walled.perNet[0].cause, 'NO_PATH');
+
+  // 同尺寸空板、同样贴边的焊盘：必须能布通。
+  // 这条锁住起/终格放行：末列格心在板外，若不放行会误报 NO_PATH。
+  const open = new Grid({ minX: 0, minY: 0, maxX: 1004, maxY: 1004, step: 10 });
+  const edgeOk = predictNets({
+    grid: open,
+    nets: [{ name: 'EDGE2', pads: [{ x: 1002, y: 100 }, { x: 1002, y: 900 }] }],
+    maxNets: 10,
+  });
+  assert.strictEqual(edgeOk.perNet[0].ok, true);
+});
