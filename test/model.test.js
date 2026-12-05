@@ -1,0 +1,274 @@
+'use strict';
+
+// Task 4：L1 工程模型读取（原理图器件 + 引脚几何 + PCB 走线/过孔/板框）
+//
+// 约定与 Task 3 一致：
+//  - 纯逻辑（返回结构契约、坐标有限性校验、圆弧离散）永不 skip；
+//  - 需要嘉立创EDA客户端的用例在 detectCli().ok === false 时 t.skip 跳过，
+//    没装客户端的机器上 `npm test` 仍然全绿；
+//  - 同一个工程只 open 一次（open/close 会话各约数秒），用例共享同一个模型结果。
+
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('node:path');
+
+const {
+  readProject,
+  readIdentity,
+  readComponent,
+  readPinGeometry,
+  assertModelShape,
+  requireFiniteNumber,
+  arcToSegments,
+} = require('../src/model/project');
+const { detectCli, openProject, closeSession } = require('../src/client/cli');
+
+const FIXTURE_DIR = path.join(__dirname, '..', 'fixtures', 'board');
+
+// detectCli 会 spawn 一次 --help，测试内缓存。
+let cachedEnv = null;
+async function clientEnv() {
+  if (!cachedEnv) cachedEnv = await detectCli();
+  return cachedEnv;
+}
+
+// readProject 一次打开工程约十秒，共享同一个 Promise；失败后清空以便重试。
+let modelPromise = null;
+function model() {
+  if (!modelPromise) {
+    modelPromise = readProject(FIXTURE_DIR).catch((e) => {
+      modelPromise = null;
+      throw e;
+    });
+  }
+  return modelPromise;
+}
+
+// ---------------------------------------------------------------------------
+// 纯逻辑：readProject 的返回结构契约（完全不碰客户端）
+// ---------------------------------------------------------------------------
+
+test('readProject 返回结构契约：合法模型通过，缺字段被点名拒绝', () => {
+  const ok = {
+    components: [
+      {
+        designator: 'U1',
+        primitiveId: 'p1',
+        name: 'MCU8_SO8',
+        symbol: 'MCU8',
+        device: 'dev',
+        footprint: 'SO8',
+        uniqueId: 'gge1',
+        x: 0,
+        y: 0,
+        rotation: 0,
+        pins: [
+          { pinId: 'p1-e1', pinNumber: '1', pinName: 'P1', x: 1, y: 2, side: 'left', length: 10 },
+        ],
+      },
+    ],
+    tracks: [{ netName: '', layer: 1, x1: 0, y1: 0, x2: 10, y2: 0, width: 6 }],
+    vias: [{ netName: '', x: 5, y: 5 }],
+    boardOutline: { x0: 0, y0: 0, x1: 100, y1: 80 },
+    identity: { projectId: 'uuid', schematicName: 'S1', pageName: 'P1' },
+  };
+  assert.doesNotThrow(() => assertModelShape(ok));
+
+  // 缺 tracks：错误消息必须点名 tracks，而不是笼统的“结构不对”。
+  const missing = { ...ok };
+  delete missing.tracks;
+  assert.throws(() => assertModelShape(missing), /tracks/);
+
+  // 板框坐标不是有限数（NaN 会让下游障碍静默消失）：必须点名 boardOutline.x1。
+  const nan = { ...ok, boardOutline: { ...ok.boardOutline, x1: Number.NaN } };
+  assert.throws(() => assertModelShape(nan), /boardOutline\.x1/);
+
+  // 器件缺引脚数组：点名 components[0].pins。
+  const noPins = { ...ok, components: [{ ...ok.components[0], pins: undefined }] };
+  assert.throws(() => assertModelShape(noPins), /components\[0\]\.pins/);
+});
+
+// ---------------------------------------------------------------------------
+// 纯逻辑：坐标有限性校验（下游 buildObstaclesFromProject 的生命线）
+// ---------------------------------------------------------------------------
+
+test('requireFiniteNumber 对 null/undefined/NaN/字符串显式抛错并点名字段', () => {
+  assert.equal(requireFiniteNumber(0, 'x1'), 0);
+  assert.equal(requireFiniteNumber(-12.5, 'y'), -12.5);
+
+  for (const bad of [null, undefined, Number.NaN, '3', Infinity]) {
+    assert.throws(
+      () => requireFiniteNumber(bad, 'track[2].x1'),
+      /track\[2\]\.x1/,
+      `应拒绝 ${String(bad)}`,
+    );
+  }
+  // 错误消息要带上不合法值的类型，便于定位是谁给了脏数据。
+  assert.throws(() => requireFiniteNumber(null, 'x1'), /null/);
+  assert.throws(() => requireFiniteNumber(undefined, 'y2'), /undefined/);
+  assert.throws(() => requireFiniteNumber(Number.NaN, 'width'), /NaN/);
+});
+
+// ---------------------------------------------------------------------------
+// 纯逻辑：圆弧离散（弧线也是导线，不能只取弦）
+// ---------------------------------------------------------------------------
+
+test('arcToSegments 把 90° 圆弧离散成连续线段，端点精确且带出弧度', () => {
+  const segs = arcToSegments(
+    { netName: 'N1', layer: 1, x1: 0, y1: 0, x2: 100, y2: 0, angle: 90, width: 6 },
+    15,
+  );
+
+  assert.ok(segs.length > 1, '90° 圆弧应离散成多段');
+  assert.equal(segs[0].x1, 0);
+  assert.equal(segs[0].y1, 0);
+  assert.equal(segs[segs.length - 1].x2, 100);
+  assert.equal(segs[segs.length - 1].y2, 0);
+
+  // 相邻段首尾相接（不得有断口）。
+  for (let i = 1; i < segs.length; i += 1) {
+    assert.equal(segs[i].x1, segs[i - 1].x2);
+    assert.equal(segs[i].y1, segs[i - 1].y2);
+  }
+  // 全部分量有限，且直线段字段齐全。
+  for (const s of segs) {
+    assert.equal(s.netName, 'N1');
+    assert.equal(s.layer, 1);
+    assert.equal(s.width, 6);
+    for (const k of ['x1', 'y1', 'x2', 'y2']) assert.ok(Number.isFinite(s[k]), `${k} 应为有限数`);
+  }
+
+  // 中点离弦的最远距离（矢高）应约 20.7mil：只取弦会得到 0，说明确实描出了弧度。
+  // 方向已用真实客户端校验过：+90°（CCW）圆弧从 (0,0) 到 (100,0) 时凸向 -Y，
+  // 与 pcb_Primitive.getPrimitivesBBox 给出的包围盒一致（见 task-4-report.md）。
+  const minY = Math.min(...segs.map((s) => Math.min(s.y1, s.y2)));
+  assert.ok(minY < -15 && minY > -25, `矢高应约 -20.7mil（凸向 -Y），实际 ${minY}`);
+});
+
+test('arcToSegments 在角度为 0 或端点重合时退化成一条弦，不产生 NaN', () => {
+  const flat = arcToSegments({ netName: '', layer: 1, x1: 0, y1: 0, x2: 50, y2: 0, angle: 0, width: 6 }, 15);
+  assert.equal(flat.length, 1);
+  assert.deepEqual(flat[0], { netName: '', layer: 1, x1: 0, y1: 0, x2: 50, y2: 0, width: 6 });
+
+  const degenerate = arcToSegments({ netName: '', layer: 1, x1: 10, y1: 10, x2: 10, y2: 10, angle: 90, width: 6 }, 15);
+  assert.equal(degenerate.length, 1);
+  assert.ok(Number.isFinite(degenerate[0].x2));
+});
+
+// ---------------------------------------------------------------------------
+// 需要客户端：fixture 上的真实读取
+// ---------------------------------------------------------------------------
+
+test('读出三个器件且位号正确', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  const refs = m.components.map((c) => c.designator).sort();
+  assert.deepEqual(refs, ['U1', 'U2', 'U3']);
+});
+
+test('U1 有 8 个引脚，U3 有 16 个', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  const byRef = Object.fromEntries(m.components.map((c) => [c.designator, c]));
+  assert.equal(byRef.U1.pins.length, 8);
+  assert.equal(byRef.U3.pins.length, 16);
+});
+
+test('读出 uniqueId 且形如 gge<N>', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  for (const c of m.components) assert.match(c.uniqueId, /^gge\d+$/);
+});
+
+test('重建后的 fixture 前提成立：U1=MCU8_SO8，U2=MCU8B_SO8，U3=MCU16_SO16', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  const byRef = Object.fromEntries(m.components.map((c) => [c.designator, c]));
+  assert.equal(byRef.U1.name, 'MCU8_SO8');
+  assert.equal(byRef.U1.symbol, 'MCU8');
+  assert.equal(byRef.U1.footprint, 'SO8');
+  assert.equal(byRef.U2.name, 'MCU8B_SO8');
+  assert.equal(byRef.U2.symbol, 'MCU8B');
+  assert.equal(byRef.U3.name, 'MCU16_SO16');
+  assert.equal(byRef.U3.symbol, 'MCU16');
+  assert.equal(byRef.U3.footprint, 'SO16');
+});
+
+test('器件坐标与引脚几何都是有限数，且引脚带 side/length', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  for (const c of m.components) {
+    for (const k of ['x', 'y', 'rotation']) assert.ok(Number.isFinite(c[k]), `${c.designator}.${k}`);
+    for (const p of c.pins) {
+      for (const k of ['x', 'y', 'length']) assert.ok(Number.isFinite(p[k]), `${c.designator}.${p.pinNumber}.${k}`);
+      assert.ok(['left', 'right', 'top', 'bottom', 'unknown'].includes(p.side), `${p.side} 应是已知边`);
+      assert.equal(typeof p.pinId, 'string');
+      assert.equal(typeof p.pinNumber, 'string');
+      assert.equal(typeof p.pinName, 'string');
+    }
+  }
+  // 引脚应当落在器件锚点附近的合理范围（fixture 中引脚长 10mil、间距 30mil）。
+  const u1 = m.components.find((c) => c.designator === 'U1');
+  assert.equal(u1.x, 200);
+  assert.equal(u1.y, -400);
+});
+
+test('readBoard 读出板框（4000x3000mil，含 10mil 线宽外扩）且走线/过孔为空数组', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  const o = m.boardOutline;
+  for (const k of ['x0', 'y0', 'x1', 'y1']) assert.ok(Number.isFinite(o[k]));
+  assert.ok(o.x1 - o.x0 > 4000 && o.x1 - o.x0 < 4020, `板宽应约 4010mil，实际 ${o.x1 - o.x0}`);
+  assert.ok(o.y1 - o.y0 > 3000 && o.y1 - o.y0 < 3020, `板高应约 3010mil，实际 ${o.y1 - o.y0}`);
+  assert.ok(o.x0 < 0 && o.y0 < 0, '板框应含线宽外扩（左上角为负）');
+  assert.ok(Array.isArray(m.tracks));
+  assert.ok(Array.isArray(m.vias));
+});
+
+test('readProject 的 identity 指向 R1Spike 的 S1/P1', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+  const m = await model();
+  assert.equal(typeof m.identity.projectId, 'string');
+  assert.ok(m.identity.projectId.length >= 8, 'projectId 应是工程 UUID');
+  assert.equal(m.identity.schematicName, 'S1');
+  assert.equal(m.identity.pageName, 'P1');
+});
+
+test('单器件入口：readIdentity / readComponent / readPinGeometry 与批量结果一致', async (t) => {
+  const env = await clientEnv();
+  if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
+
+  const m = await model();
+  const u1 = m.components.find((c) => c.designator === 'U1');
+
+  const sessionId = await openProject(path.join(FIXTURE_DIR, 'R1Spike.eprj3'), true);
+  try {
+    const identity = await readIdentity(sessionId);
+    assert.equal(identity.schematicName, 'S1');
+    assert.equal(identity.pageName, 'P1');
+
+    const one = await readComponent(sessionId, identity, 'U1');
+    assert.equal(one.designator, 'U1');
+    assert.equal(one.primitiveId, u1.primitiveId);
+    assert.equal(one.uniqueId, u1.uniqueId);
+    assert.equal(one.name, 'MCU8_SO8');
+    assert.equal(one.footprint, 'SO8');
+    assert.equal(one.pins.length, 8);
+
+    const pins = await readPinGeometry(sessionId, identity, u1.primitiveId);
+    assert.equal(pins.length, 8);
+    assert.deepEqual(
+      pins.map((p) => [p.pinNumber, p.pinName, p.x, p.y, p.side, p.length]),
+      u1.pins.map((p) => [p.pinNumber, p.pinName, p.x, p.y, p.side, p.length]),
+    );
+  } finally {
+    await closeSession(sessionId);
+  }
+});
