@@ -28,12 +28,36 @@ test('parseRecord 对缺尾管道或非 JSON 返回 null', () => {
   assert.equal(parseRecord('not json||{}|'), null);
 });
 
-test('semanticHashOfFile 忽略 ticket 与 DOCHEAD 的 version', () => {
+test('semanticHashOfFile 忽略 ticket 与任意记录的 version', () => {
   const a = '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1}|' +
             '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"version":1}|';
   const b = '{"type":"DOCHEAD","ticket":99,"id":"DOCHEAD"}||{"version":7}|' +
             '{"type":"LINE","ticket":42,"id":"a1"}||{"startX":1}|';
   assert.equal(semanticHashOfFile(a), semanticHashOfFile(b));
+
+  // 非 DOCHEAD 记录上的 version 也必须被剔除：否则删掉 stripVersion 本用例仍会过。
+  const v1 = '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1,"version":1}|';
+  const v7 = '{"type":"LINE","ticket":2,"id":"a1"}||{"startX":1,"version":7}|';
+  assert.equal(semanticHashOfFile(v1), semanticHashOfFile(v7));
+
+  // 混合 DOCHEAD + 非 DOCHEAD：两侧 version / ticket 全改，内容不变 → 同哈希。
+  const mixedA = '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"version":1}|' +
+                 '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1,"version":1}|';
+  const mixedB = '{"type":"DOCHEAD","ticket":99,"id":"DOCHEAD"}||{"version":7}|' +
+                 '{"type":"LINE","ticket":42,"id":"a1"}||{"startX":1,"version":7}|';
+  assert.equal(semanticHashOfFile(mixedA), semanticHashOfFile(mixedB));
+});
+
+test('semanticHashOfFile 覆盖缺行尾 | 与 LF 的末条记录', () => {
+  // 真实 .esch2 的末条记录就没有 `|`+LF 收尾（见 src/snapshot.js 顶部注释 A 段）。
+  const head = '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1}|\n';
+  const withTail = head + '{"type":"VIA","ticket":2,"id":"b2"}||{"x":5}';
+  const withoutTail = head;
+  assert.notEqual(semanticHashOfFile(withTail), semanticHashOfFile(withoutTail));
+
+  // 真被截断的记录（补上 `|` 也不是合法 JSON）仍然丢弃，不得污染哈希。
+  const truncated = head + '{"type":"VIA","ticket":2,"id":"b2"}||{"x":5';
+  assert.equal(semanticHashOfFile(truncated), semanticHashOfFile(withoutTail));
 });
 
 test('semanticHashOfFile 捕获几何变化', () => {

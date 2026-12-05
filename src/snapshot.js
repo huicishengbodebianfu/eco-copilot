@@ -25,9 +25,11 @@
 //     实测 `P1.esch2` 的**最后一条 ATTR 记录既没有行尾 `|` 也没有 LF**：
 //     LF 计数 361 而记录 362 条，文件末字节是 `}`（`..."yAxisDirection":"up"}`）。
 //     `.ecfg` / `.epcb2` 则是正常的 `|` + LF 收尾。
-//     ⇒ 本模块严格按 §5.1 解析：缺行尾 `|` 的行 `parseRecord` 返回 `null`（可被用例验证）。
-//       代价是**真实文件里那条未收尾的尾记录不进语义哈希** —— 保守方向（宁可漏算一条，
-//       也不把残缺片段当数据），已写入 task-1-report.md 的顾虑。
+//     ⇒ 处理方式：`parseRecord` 仍严格按 §5.1 —— 缺行尾 `|` 的行返回 `null`（brief 用例 2
+//       固定了这条语义，不改它）；只在 `semanticKeys` 里对**文件最后一段**做一次"补 `|` 重试"。
+//       于是真实文件里那条未收尾的尾记录照常进入语义哈希 / 几何哈希 —— 否则"改的正好是最后
+//       一个图元"这种最容易发生的 ECO 场景会算出未变的哈希，等于在最关键处失效。
+//       真被截断的记录补上 `|` 后仍然不是合法 JSON，照旧丢弃，不会把残缺片段当成数据。
 //  B. §5.7 把 Y 轴方向字段写作 `tyAxisDirection`；磁盘上真实字段名是 **`yAxisDirection`**
 //     （CANVAS / RECT / ATTR 载荷里均为 `"yAxisDirection":"up"`）。字段名以磁盘为准。
 //  C. §5.1 把"删除"写作载荷置空串 `||""`；实测 `.epcb2` 里存在**载荷为空**的记录：
@@ -133,9 +135,18 @@ function semanticKey(record, types) {
 
 /** 一段记录流文本 → 排序后的语义排序键列表。 */
 function semanticKeys(text, types) {
+  const chunks = String(text ?? '').split('\n');
+  const lastIndex = chunks.length - 1;
   const keys = [];
-  for (const line of String(text ?? '').split('\n')) {
-    const record = parseRecord(line);
+  for (let index = 0; index < chunks.length; index += 1) {
+    const line = chunks[index];
+    let record = parseRecord(line);
+    if (!record && index === lastIndex) {
+      // 真实 .esch2 的末条记录可能既没有行尾 `|` 也没有 LF（顶部注释 A 段）。
+      // 只对最后一段补一次 `|` 重试；真截断的记录补完仍非合法 JSON，照旧丢弃。
+      const withoutCr = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (withoutCr !== '' && !withoutCr.endsWith('|')) record = parseRecord(withoutCr + '|');
+    }
     if (!record) continue;
     const key = semanticKey(record, types);
     if (key !== null) keys.push(key);

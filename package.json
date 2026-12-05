@@ -4,7 +4,7 @@
   "private": true,
   "description": "改板参谋 / eco-copilot：读嘉立创EDA .eprj3 工程、做换型改版、并在动铜前预判可布通性",
   "engines": {
-    "node": ">=18"
+    "node": ">=21.0.0"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
