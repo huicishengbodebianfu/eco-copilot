@@ -284,14 +284,14 @@ test('8. buildObstaclesFromProject：栅格覆盖板框，component pin 与 via 
   // 板框之外一律不可布。
   assert.strictEqual(grid.isBlocked(1001, 500), true);
 
-  // step 缺省值必须是一个明确的固定值（0.254），不能依赖运行时环境。
+  // step 缺省值必须是一个明确的固定值（10 mil = 0.254 mm），不能依赖运行时环境。
   const withDefaultStep = buildObstaclesFromProject({
     components: [],
     tracks: [],
     vias: [],
     boardOutline: { x0: 0, y0: 0, x1: 10, y1: 10 },
   });
-  assert.strictEqual(withDefaultStep.grid.step, 0.254);
+  assert.strictEqual(withDefaultStep.grid.step, 10);
 });
 
 // ---- 9. 确定性 ----
@@ -377,5 +377,49 @@ test('10. buildObstaclesFromProject：非有限坐标抛错且错误信息点名
       boardOutline: outline,
       step: 10,
     }),
+  );
+});
+
+// ---- 11. 真实尺寸板框 + 缺省 step：栅格必须落在可用量级 ----
+
+test('11. 100 mm 见方板框不传 step：默认栅格在 15 万格量级（锁住 mil 口径）', () => {
+  const { grid } = buildObstaclesFromProject({
+    components: [],
+    tracks: [],
+    vias: [],
+    // 100 mm = 3937.0079 mil
+    boardOutline: { x0: 0, y0: 0, x1: 3937.0079, y1: 3937.0079 },
+  });
+
+  assert.strictEqual(grid.step, 10, '缺省 step 必须是 10 mil（= 0.254 mm）');
+  assert.strictEqual(grid.NX, Math.ceil(3937.0079 / 10));
+  assert.strictEqual(grid.NY, Math.ceil(3937.0079 / 10));
+
+  const cellCount = grid.NX * grid.NY;
+  assert.ok(cellCount < 500_000, `默认栅格应在 15 万格量级，实际 ${cellCount} 格`);
+  assert.ok(cellCount > 100_000, `默认栅格不应粗到失真，实际 ${cellCount} 格`);
+});
+
+// ---- 12. 格数上限护栏 ----
+
+test('12. 荒唐的 step：超过格数上限时抛错，错误信息说明格数与建议', () => {
+  assert.throws(
+    () =>
+      buildObstaclesFromProject({
+        components: [],
+        tracks: [],
+        vias: [],
+        // 同一块 100 mm 见方板，step=0.001 会要求约 1.55e13 个格。
+        boardOutline: { x0: 0, y0: 0, x1: 3937.0079, y1: 3937.0079 },
+        step: 0.001,
+      }),
+    (err) => {
+      assert.match(err.message, /step/);
+      assert.match(err.message, /0\.001/);
+      assert.match(err.message, /超过上限/);
+      assert.match(err.message, /4000000/);
+      assert.match(err.message, /建议|请传入更大的 step/);
+      return true;
+    },
   );
 });

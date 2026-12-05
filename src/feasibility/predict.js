@@ -31,10 +31,14 @@ const DIRS = [
   [0, -1],
 ];
 
-// 缺省步长：0.254。这是 EDA 工具常见的 0.254 mm（= 10 mil）默认布线栅格的数值，
-// 便于和设计端默认栅格对齐（见 grid.js：世界坐标单位为 mil，step 与坐标同单位）。
-// 注意：真实大板请显式传入 step —— 用 0.254 量级的小步长会把板面切成极多格。
-const DEFAULT_STEP = 0.254;
+// 缺省步长：10 mil = 0.254 mm。旧 KiCad 脚本按 0.254 mm 栅格布线，换算到本模块的
+// mil 世界坐标（见 grid.js）即 10 mil，两者等价。100 mm 见方板 → ceil(3937.0079/10)
+// ≈ 394 × 394 ≈ 15.5 万格，这才是可用量级；用 0.254（mil）量级会得到 2.4 亿格而爆内存。
+const DEFAULT_STEP = 10;
+
+// 栅格格数上限：4_000_000 格 ≈ 4 MB 的 Uint8Array。默认值正确不代表调用方不会传一个
+// 荒唐的 step，静默分配上百 MB 会表现为"程序卡死"，所以超限一律抛明确错误。
+const MAX_CELLS = 4000000;
 
 // ---- 单段 A* ----
 
@@ -352,6 +356,18 @@ function requireFiniteNumber(value, field) {
 }
 
 /**
+ * 给定板框尺寸，给出能让 NX*NY 落回格数上限内的最小整数 step。
+ * 只用于报错时给出可执行建议，不参与建模。
+ */
+function suggestStep(width, height) {
+  let candidate = Math.max(1, Math.ceil(Math.sqrt((width * height) / MAX_CELLS)));
+  while (Math.ceil(width / candidate) * Math.ceil(height / candidate) > MAX_CELLS) {
+    candidate = Math.max(candidate + 1, Math.ceil(candidate * 1.05));
+  }
+  return candidate;
+}
+
+/**
  * buildObstaclesFromProject({ components, tracks, vias, boardOutline, step })
  * -> { grid, lockedCount, netlessCount }
  *
@@ -402,6 +418,22 @@ function buildObstaclesFromProject(project) {
       requireFiniteNumber(pins[j].x, `components[${i}].pins[${j}].x`);
       requireFiniteNumber(pins[j].y, `components[${i}].pins[${j}].y`);
     }
+  }
+
+  // Grid 构造时会立刻分配 NX*NY 字节。这里用同一套公式先算格数并设上限护栏：
+  // 超限时抛出可读错误（实际格数 + 建议 step），而不是让调用方撞上一次上百 MB 的
+  // 静默分配失败（表现为"程序卡死"）。
+  const boardWidth = outline.x1 - outline.x0;
+  const boardHeight = outline.y1 - outline.y0;
+  const nx = Math.max(1, Math.ceil(boardWidth / step));
+  const ny = Math.max(1, Math.ceil(boardHeight / step));
+  const cellCount = nx * ny;
+  if (cellCount > MAX_CELLS) {
+    throw new Error(
+      `buildObstaclesFromProject: step=${step} 会生成 ${nx} × ${ny} = ${cellCount} 个格，` +
+        `超过上限 ${MAX_CELLS}（约 ${MAX_CELLS / 1000000} MB 的栅格）；` +
+        `请传入更大的 step（这块板建议 step 至少 ${suggestStep(boardWidth, boardHeight)}）`,
+    );
   }
 
   const grid = new Grid({
