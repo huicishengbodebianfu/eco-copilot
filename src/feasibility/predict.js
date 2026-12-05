@@ -1,0 +1,442 @@
+'use strict';
+
+/**
+ * 布通性预测（Task 2b）。
+ *
+ * 复用 `Grid`（src/feasibility/grid.js）作为唯一栅格：所有"能不能走"的判断都通过
+ * `grid.isBlocked(世界坐标)` 完成，绝不直接读 `grid.obstacles`、也不靠 `cellOf` + 数组下标，
+ * 因为 `NX = ceil((maxX-minX)/step)` 时末列的格心可能越过 maxX，直接读数组会把板外
+ * 当成自由走廊而漏挡。
+ *
+ * 算法：每个网络按「已连通焊盘集合 ↔ 最近未连通焊盘」的贪心顺序逐段跑四邻域 A*。
+ * 代价用整数表示（步进 1 → 5，折向 0.6 → 3），f 值精确相等，优先级并列时再按
+ * (cx, cy, dir) 做稳定次序比较。因此同一输入两次调用得到的 path / blockedAt 逐字节一致。
+ *
+ * 零运行时依赖：只用 Node 内置能力（本文件甚至不引额外模块，除 Grid）。
+ */
+
+const { Grid } = require('./grid');
+
+// 代价放大 5 倍后全部为整数：步进 1 → 5，折向罚 0.6 → 3。
+// 这样堆里的 f 值不会因为浮点尾差把本应并列的两个状态排出不同结果。
+const SCALE = 5;
+const STEP_COST = 1 * SCALE;
+const TURN_COST = 3; // 0.6 × 5
+
+// 四邻域，固定展开顺序（东、南、西、北）→ 邻居遍历也是确定性的。
+const DIRS = [
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+  [0, -1],
+];
+
+// 缺省步长：0.254。这是 EDA 工具常见的 0.254 mm（= 10 mil）默认布线栅格的数值，
+// 便于和设计端默认栅格对齐（见 grid.js：世界坐标单位为 mil，step 与坐标同单位）。
+// 注意：真实大板请显式传入 step —— 用 0.254 量级的小步长会把板面切成极多格。
+const DEFAULT_STEP = 0.254;
+
+// ---- 单段 A* ----
+
+function manhattan(ax, ay, bx, by) {
+  return Math.abs(ax - bx) + Math.abs(ay - by);
+}
+
+/**
+ * 在栅格上找从焊盘 from 到焊盘 to 的一段路径。
+ * 返回 { cells } 或 { blockedAt }（可行时必带 cells；不可行时给出"目标焊盘与最近可达格的中点"）。
+ */
+function findPath(grid, from, to) {
+  const NX = grid.NX;
+  const NY = grid.NY;
+
+  const startCell = grid.cellOf(from.x, from.y);
+  const goalCell = grid.cellOf(to.x, to.y);
+  const sx = startCell[0];
+  const sy = startCell[1];
+  const gx = goalCell[0];
+  const gy = goalCell[1];
+
+  if (sx === gx && sy === gy) {
+    return { cells: [[sx, sy]] };
+  }
+
+  const cellCount = NX * NY;
+  const stateCount = cellCount * 4;
+  const gScore = new Float64Array(stateCount);
+  gScore.fill(Infinity);
+  const parent = new Int32Array(stateCount);
+  parent.fill(-1);
+  const closed = new Uint8Array(stateCount);
+
+  // 格的可通行性缓存：0 未知 / 1 可通行 / 2 障碍。
+  // 起点、终点格先按焊盘自身放行（焊盘已确认不在障碍上），这样末列格心越过 maxX
+  // 的极小概率情形不会误报 BLOCKED。
+  const cellState = new Uint8Array(cellCount);
+  cellState[sy * NX + sx] = 1;
+  cellState[gy * NX + gx] = 1;
+
+  function isFreeCell(cx, cy) {
+    const idx = cy * NX + cx;
+    const known = cellState[idx];
+    if (known !== 0) return known === 1;
+
+    const world = grid.toWorld(cx, cy);
+    // 规则：只信 isBlocked(世界坐标)。板外坐标它恒为 true，末列越界也自然被挡。
+    const blocked = grid.isBlocked(world[0], world[1]);
+    cellState[idx] = blocked ? 2 : 1;
+    return !blocked;
+  }
+
+  // 二叉堆用两个平行数组（状态号 / f 值），热路径不建对象。
+  const heapStates = [];
+  const heapFs = [];
+
+  function entryLess(i, j) {
+    const fi = heapFs[i];
+    const fj = heapFs[j];
+    if (fi !== fj) return fi < fj;
+    // f 并列时按 (cx, cy, dir) 比较，结果与插入顺序、对象键序无关。
+    const si = heapStates[i];
+    const sj = heapStates[j];
+    const ci = Math.floor(si / 4);
+    const cj = Math.floor(sj / 4);
+    const xi = ci % NX;
+    const xj = cj % NX;
+    if (xi !== xj) return xi < xj;
+    const yi = (ci - xi) / NX;
+    const yj = (cj - xj) / NX;
+    if (yi !== yj) return yi < yj;
+    return si % 4 < sj % 4;
+  }
+
+  function heapSwap(i, j) {
+    const state = heapStates[i];
+    heapStates[i] = heapStates[j];
+    heapStates[j] = state;
+    const f = heapFs[i];
+    heapFs[i] = heapFs[j];
+    heapFs[j] = f;
+  }
+
+  function heapPush(state, f) {
+    let i = heapStates.length;
+    heapStates.push(state);
+    heapFs.push(f);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!entryLess(i, p)) break;
+      heapSwap(i, p);
+      i = p;
+    }
+  }
+
+  function heapPop() {
+    const top = heapStates[0];
+    const last = heapStates.length - 1;
+    if (last === 0) {
+      heapStates.pop();
+      heapFs.pop();
+      return top;
+    }
+
+    heapStates[0] = heapStates[last];
+    heapFs[0] = heapFs[last];
+    heapStates.pop();
+    heapFs.pop();
+
+    const n = heapStates.length;
+    let i = 0;
+    for (;;) {
+      const left = i * 2 + 1;
+      const right = left + 1;
+      let smallest = i;
+      if (left < n && entryLess(left, smallest)) smallest = left;
+      if (right < n && entryLess(right, smallest)) smallest = right;
+      if (smallest === i) break;
+      heapSwap(i, smallest);
+      i = smallest;
+    }
+    return top;
+  }
+
+  // 起点：四个方向各放一个 g=0 的状态，首步不付折向罚。
+  const startBase = (sy * NX + sx) * 4;
+  const startH = SCALE * manhattan(sx, sy, gx, gy);
+  for (let dir = 0; dir < 4; dir += 1) {
+    const state = startBase + dir;
+    gScore[state] = 0;
+    heapPush(state, startH);
+  }
+
+  // "离目标格最近的已闭合格"：NO_PATH 时用它求 blockedAt。并列按 (cx, cy) 取小。
+  let bestCx = sx;
+  let bestCy = sy;
+  let bestD2 = (sx - gx) * (sx - gx) + (sy - gy) * (sy - gy);
+  let goalState = -1;
+
+  while (heapStates.length > 0) {
+    const state = heapPop();
+    if (closed[state] === 1) continue;
+    closed[state] = 1;
+
+    const cellIndex = Math.floor(state / 4);
+    const cx = cellIndex % NX;
+    const cy = (cellIndex - cx) / NX;
+
+    const d2 = (cx - gx) * (cx - gx) + (cy - gy) * (cy - gy);
+    if (d2 < bestD2 || (d2 === bestD2 && (cx < bestCx || (cx === bestCx && cy < bestCy)))) {
+      bestD2 = d2;
+      bestCx = cx;
+      bestCy = cy;
+    }
+
+    if (cx === gx && cy === gy) {
+      goalState = state;
+      break;
+    }
+
+    const prevDir = state % 4;
+    const baseG = gScore[state];
+
+    for (let dir = 0; dir < 4; dir += 1) {
+      const nx = cx + DIRS[dir][0];
+      const ny = cy + DIRS[dir][1];
+      if (nx < 0 || nx >= NX || ny < 0 || ny >= NY) continue;
+      if (!isFreeCell(nx, ny)) continue;
+
+      const nextState = (ny * NX + nx) * 4 + dir;
+      if (closed[nextState] === 1) continue;
+
+      const nextG = baseG + STEP_COST + (dir === prevDir ? 0 : TURN_COST);
+      if (nextG < gScore[nextState]) {
+        gScore[nextState] = nextG;
+        parent[nextState] = state;
+        heapPush(nextState, nextG + SCALE * manhattan(nx, ny, gx, gy));
+      }
+    }
+  }
+
+  if (goalState < 0) {
+    const world = grid.toWorld(bestCx, bestCy);
+    return { blockedAt: [(to.x + world[0]) / 2, (to.y + world[1]) / 2] };
+  }
+
+  const cells = [];
+  let cursor = goalState;
+  while (cursor !== -1) {
+    const cellIndex = Math.floor(cursor / 4);
+    const cx = cellIndex % NX;
+    const cy = (cellIndex - cx) / NX;
+    cells.push([cx, cy]);
+    cursor = parent[cursor];
+  }
+  cells.reverse();
+  return { cells };
+}
+
+// ---- 单个网络 ----
+
+function appendSegmentPoints(points, grid, from, to, cells) {
+  function pushUnique(x, y) {
+    if (points.length > 0) {
+      const last = points[points.length - 1];
+      if (last[0] === x && last[1] === y) return;
+    }
+    points.push([x, y]);
+  }
+
+  // 首点必须是起点焊盘、末点必须是终点焊盘；中间的格心只作折线路径的拐点。
+  pushUnique(from.x, from.y);
+  for (let i = 0; i < cells.length; i += 1) {
+    const world = grid.toWorld(cells[i][0], cells[i][1]);
+    pushUnique(world[0], world[1]);
+  }
+  pushUnique(to.x, to.y);
+}
+
+function predictOneNet(grid, net) {
+  const name = net.name;
+  const pads = Array.isArray(net.pads) ? net.pads : [];
+
+  // 优先级 1：焊盘数不足。
+  if (pads.length < 2) {
+    return { name, ok: false, cause: 'SINGLE_PAD' };
+  }
+
+  // 优先级 2：任何一个焊盘本身落在障碍格上，它迟早会成为某一段的端点。
+  for (let i = 0; i < pads.length; i += 1) {
+    if (grid.isBlocked(pads[i].x, pads[i].y)) {
+      return { name, ok: false, cause: 'BLOCKED', blockedAt: [pads[i].x, pads[i].y] };
+    }
+  }
+
+  const connected = [0];
+  const remaining = [];
+  for (let i = 1; i < pads.length; i += 1) remaining.push(i);
+
+  const points = [];
+
+  while (remaining.length > 0) {
+    // 已连通点集里最近的一对；并列时取索引更小者（遍历顺序固定），保证确定性。
+    let fromIdx = -1;
+    let toIdx = -1;
+    let bestD2 = Infinity;
+    for (let r = 0; r < remaining.length; r += 1) {
+      const candidate = remaining[r];
+      for (let c = 0; c < connected.length; c += 1) {
+        const base = connected[c];
+        const dx = pads[candidate].x - pads[base].x;
+        const dy = pads[candidate].y - pads[base].y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          fromIdx = base;
+          toIdx = candidate;
+        }
+      }
+    }
+
+    const segment = findPath(grid, pads[fromIdx], pads[toIdx]);
+    // 优先级 3：起终点都可通行，但中间被隔断。
+    if (!segment.cells) {
+      return { name, ok: false, cause: 'NO_PATH', blockedAt: segment.blockedAt };
+    }
+
+    appendSegmentPoints(points, grid, pads[fromIdx], pads[toIdx], segment.cells);
+
+    connected.push(toIdx);
+    remaining.splice(remaining.indexOf(toIdx), 1);
+  }
+
+  return { name, ok: true, path: points };
+}
+
+// ---- 对外接口 ----
+
+/**
+ * predictNets({ grid, nets, maxNets })
+ * -> { feasible, perNet: [{ name, ok, path?, blockedAt?, cause? }] }
+ *
+ * cause: 'BLOCKED' | 'NO_PATH' | 'TOO_MANY_NETS' | 'SINGLE_PAD'
+ */
+function predictNets({ grid, nets, maxNets } = {}) {
+  const netList = Array.isArray(nets) ? nets : [];
+  const limit = typeof maxNets === 'number' && !Number.isNaN(maxNets) ? maxNets : Infinity;
+
+  // 优先级 0（全局）：超阈值不做任何搜索、不碰栅格、也不读焊盘坐标。
+  if (netList.length > limit) {
+    return {
+      feasible: false,
+      perNet: netList.map((net) => ({ name: net.name, ok: false, cause: 'TOO_MANY_NETS' })),
+    };
+  }
+
+  const perNet = netList.map((net) => predictOneNet(grid, net));
+  return { feasible: perNet.every((net) => net.ok), perNet };
+}
+
+function describeValue(value) {
+  if (typeof value === 'number') return String(value);
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  return typeof value;
+}
+
+function requireFiniteNumber(value, field) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(
+      `buildObstaclesFromProject: ${field} 必须为有限数值（实际为 ${describeValue(value)}）`,
+    );
+  }
+}
+
+/**
+ * buildObstaclesFromProject({ components, tracks, vias, boardOutline, step })
+ * -> { grid, lockedCount, netlessCount }
+ *
+ * - 所有 track（无论 netName 是否为空）都按铜段当障碍；空 netName 计入 netlessCount，
+ *   有网段计入 lockedCount。
+ * - component 的每个 pin、每个 via 位置都按障碍处理（输入形状不含尺寸，按最小障碍=所在格标记）。
+ * - 任何非有限坐标都在建栅格前抛错，错误信息点名字段，绝不返回 NaN 造成的假栅格。
+ */
+function buildObstaclesFromProject(project) {
+  const input = project || {};
+  const step = input.step === undefined || input.step === null ? DEFAULT_STEP : input.step;
+  requireFiniteNumber(step, 'step');
+  if (!(step > 0)) {
+    throw new Error(`buildObstaclesFromProject: step 必须为正数（实际为 ${step}）`);
+  }
+
+  const outline = input.boardOutline || {};
+  requireFiniteNumber(outline.x0, 'boardOutline.x0');
+  requireFiniteNumber(outline.y0, 'boardOutline.y0');
+  requireFiniteNumber(outline.x1, 'boardOutline.x1');
+  requireFiniteNumber(outline.y1, 'boardOutline.y1');
+  if (!(outline.x1 > outline.x0) || !(outline.y1 > outline.y0)) {
+    throw new Error('buildObstaclesFromProject: boardOutline 必须满足 x1 > x0 且 y1 > y0');
+  }
+
+  const tracks = Array.isArray(input.tracks) ? input.tracks : [];
+  const vias = Array.isArray(input.vias) ? input.vias : [];
+  const components = Array.isArray(input.components) ? input.components : [];
+
+  // 先整体校验，再建栅格：避免出现"部分 input 为 NaN"的半成品结果。
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    requireFiniteNumber(track.x1, `tracks[${i}].x1`);
+    requireFiniteNumber(track.y1, `tracks[${i}].y1`);
+    requireFiniteNumber(track.x2, `tracks[${i}].x2`);
+    requireFiniteNumber(track.y2, `tracks[${i}].y2`);
+    requireFiniteNumber(track.width, `tracks[${i}].width`);
+  }
+
+  for (let i = 0; i < vias.length; i += 1) {
+    requireFiniteNumber(vias[i].x, `vias[${i}].x`);
+    requireFiniteNumber(vias[i].y, `vias[${i}].y`);
+  }
+
+  for (let i = 0; i < components.length; i += 1) {
+    const pins = Array.isArray(components[i].pins) ? components[i].pins : [];
+    for (let j = 0; j < pins.length; j += 1) {
+      requireFiniteNumber(pins[j].x, `components[${i}].pins[${j}].x`);
+      requireFiniteNumber(pins[j].y, `components[${i}].pins[${j}].y`);
+    }
+  }
+
+  const grid = new Grid({
+    minX: outline.x0,
+    minY: outline.y0,
+    maxX: outline.x1,
+    maxY: outline.y1,
+    step,
+  });
+
+  let lockedCount = 0;
+  let netlessCount = 0;
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    if (track.netName) {
+      lockedCount += 1;
+    } else {
+      netlessCount += 1;
+    }
+    grid.blockSegment(track.x1, track.y1, track.x2, track.y2, track.width / 2);
+  }
+
+  for (let i = 0; i < vias.length; i += 1) {
+    grid.blockCircle(vias[i].x, vias[i].y, 0);
+  }
+
+  for (let i = 0; i < components.length; i += 1) {
+    const pins = Array.isArray(components[i].pins) ? components[i].pins : [];
+    for (let j = 0; j < pins.length; j += 1) {
+      grid.blockCircle(pins[j].x, pins[j].y, 0);
+    }
+  }
+
+  return { grid, lockedCount, netlessCount };
+}
+
+module.exports = { predictNets, buildObstaclesFromProject };
