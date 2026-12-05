@@ -20,6 +20,7 @@ const {
   assertModelShape,
   requireFiniteNumber,
   arcToSegments,
+  buildTracks,
 } = require('../src/model/project');
 const { detectCli, openProject, closeSession } = require('../src/client/cli');
 
@@ -156,6 +157,79 @@ test('arcToSegments 在角度为 0 或端点重合时退化成一条弦，不产
 });
 
 // ---------------------------------------------------------------------------
+// 纯逻辑：raw → tracks / vias 变换（硬约束"Line+Arc 都是导线"的自动化回归保护）
+// ---------------------------------------------------------------------------
+
+test('buildTracks：1 条铜线 + 1 段 90° 铜弧 ⇒ 7 段，接点首尾相接且坐标全有限', () => {
+  const lines = [{ netName: 'N1', layer: 1, x1: 0, y1: 0, x2: 100, y2: 0, width: 6 }];
+  // 弧接着直线终点：(100,0) → (200,0)，+90° 应凸向 −Y（与 API bbox 校验过的方向一致）
+  const arcs = [{ netName: 'A1', layer: 1, x1: 100, y1: 0, x2: 200, y2: 0, angle: 90, width: 6 }];
+  const { tracks, vias } = buildTracks({ lines, arcs, vias: [{ netName: 'V1', x: 10, y: 20 }] });
+
+  assert.equal(tracks.length, 7, 'Line 1 段 + 90° 弧按 15° 离散 6 段');
+  assert.deepEqual(vias, [{ netName: 'V1', x: 10, y: 20 }]);
+
+  // 第 0 段是铜线本身（字段与输入逐一对应，不被改写）
+  assert.deepEqual(tracks[0], {
+    netName: 'N1',
+    layer: 1,
+    x1: 0,
+    y1: 0,
+    x2: 100,
+    y2: 0,
+    width: 6,
+  });
+
+  // 弧在直线终点处接上，随后每段首尾相接，最后一段落到弧终点
+  assert.equal(tracks[1].x1, 100);
+  assert.equal(tracks[1].y1, 0);
+  for (let i = 2; i < tracks.length; i += 1) {
+    assert.equal(tracks[i].x1, tracks[i - 1].x2, `第 ${i} 段起点应接第 ${i - 1} 段终点`);
+    assert.equal(tracks[i].y1, tracks[i - 1].y2, `第 ${i} 段起点应接第 ${i - 1} 段终点`);
+  }
+  assert.equal(tracks[6].x2, 200);
+  assert.equal(tracks[6].y2, 0);
+
+  // 所有交付给下游的分量必须有限（Line 与 Arc 两路都要查）
+  for (const t of tracks) {
+    assert.equal(t.netName === 'N1' || t.netName === 'A1', true);
+    for (const k of ['layer', 'x1', 'y1', 'x2', 'y2', 'width']) {
+      assert.ok(Number.isFinite(t[k]), `${k} 应为有限数`);
+    }
+  }
+
+  // 弧确实被描成弧、不是只留一根弦：矢高约 −20.7mil
+  const minY = Math.min(...tracks.slice(1).map((t) => Math.min(t.y1, t.y2)));
+  assert.ok(minY < -15 && minY > -25, `弧矢高应约 −20.7mil，实际 ${minY}`);
+});
+
+test('buildTracks：非铜层图元（丝印 3 / 元件外形 48 / 板框 11 / 底层阻焊 4）被丢弃', () => {
+  const at = { x1: 0, y1: 0, x2: 10, y2: 0, width: 6 };
+  const lines = [
+    { netName: '', layer: 3, ...at },
+    { netName: '', layer: 48, ...at },
+    { netName: '', layer: 11, ...at },
+    { netName: '', layer: 2, ...at }, // 底层铜，保留
+    { netName: '', layer: 15, ...at }, // 内层 1，保留
+  ];
+  const arcs = [{ netName: '', layer: 4, ...at, angle: 90 }];
+  const { tracks } = buildTracks({ lines, arcs, vias: [] });
+
+  assert.deepEqual(tracks.map((t) => t.layer), [2, 15]);
+});
+
+test('buildTracks：lines/arcs/vias 全空（或客户端返回 null）时返回空数组', () => {
+  assert.deepEqual(buildTracks({ lines: [], arcs: [], vias: [] }), { tracks: [], vias: [] });
+  assert.deepEqual(buildTracks({ lines: null, arcs: null, vias: null }), { tracks: [], vias: [] });
+  assert.deepEqual(buildTracks({}), { tracks: [], vias: [] });
+});
+
+test('buildTracks：坐标有 NaN 时抛出并点名字段，不静默产出坏走线', () => {
+  const lines = [{ netName: '', layer: 1, x1: 0, y1: 0, x2: Number.NaN, y2: 0, width: 6 }];
+  assert.throws(() => buildTracks({ lines, arcs: [], vias: [] }), /lines\[0\]\.x2/);
+});
+
+// ---------------------------------------------------------------------------
 // 需要客户端：fixture 上的真实读取
 // ---------------------------------------------------------------------------
 
@@ -227,8 +301,9 @@ test('readBoard 读出板框（4000x3000mil，含 10mil 线宽外扩）且走线
   assert.ok(o.x1 - o.x0 > 4000 && o.x1 - o.x0 < 4020, `板宽应约 4010mil，实际 ${o.x1 - o.x0}`);
   assert.ok(o.y1 - o.y0 > 3000 && o.y1 - o.y0 < 3020, `板高应约 3010mil，实际 ${o.y1 - o.y0}`);
   assert.ok(o.x0 < 0 && o.y0 < 0, '板框应含线宽外扩（左上角为负）');
-  assert.ok(Array.isArray(m.tracks));
-  assert.ok(Array.isArray(m.vias));
+  // fixture 刻意不含铜：这里必须是"真的空"，不能只验类型（Array.isArray 会给假覆盖）。
+  assert.deepEqual(m.tracks, []);
+  assert.deepEqual(m.vias, []);
 });
 
 test('readProject 的 identity 指向 R1Spike 的 S1/P1', async (t) => {

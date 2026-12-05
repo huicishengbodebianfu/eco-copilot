@@ -510,16 +510,18 @@ async function readPinGeometry(sessionId, identity, primitiveId) {
   return normalizePins(raw, primitiveId);
 }
 
-// 板级模型：铜层直线段（含圆弧离散）+ 过孔 + 板框包围盒。
-async function readBoard(sessionId) {
-  const raw = await invokeCode(sessionId, BOARD_CODE, undefined, 'readBoard');
-  if (!raw || typeof raw !== 'object') throw new Error('MODEL_SHAPE: readBoard 的返回值必须是对象');
-  if (!raw.boardOutline) {
-    throw new Error('BOARD_OUTLINE_MISSING: PCB 板框层（layer 11）没有图元，无法确定板框');
-  }
+// raw 图元视图 → 下游模型（纯函数，可离线回归）：
+//  - 直线与圆弧都算导线（硬约束：只取 Line 会漏弧线里的铜）；
+//  - 只保留铜层（顶层/底层/内层 15..44），丝印/板框/机械层一律丢弃；
+//  - 弧按 ≤15° 离散成首尾相接的直线段；
+//  - 每个数值都过 requireFiniteNumber，坏坐标当场点名抛错。
+function buildTracks(raw) {
+  const source = raw || {};
+  const lines = source.lines || [];
+  const arcs = source.arcs || [];
 
   const tracks = [];
-  (raw.lines || []).forEach((l, i) => {
+  lines.forEach((l, i) => {
     const layer = requireFiniteNumber(l.layer, `lines[${i}].layer`);
     if (!isCopperLayer(layer)) return; // 丝印/板框/机械层不是铜
     tracks.push({
@@ -532,18 +534,31 @@ async function readBoard(sessionId) {
       width: requireFiniteNumber(l.width, `lines[${i}].width`),
     });
   });
-  (raw.arcs || []).forEach((a, i) => {
+  arcs.forEach((a, i) => {
     const layer = requireFiniteNumber(a.layer, `arcs[${i}].layer`);
     if (!isCopperLayer(layer)) return;
     // 弧线也是导线：离散成连续直线段，避免下游漏铜。
     for (const seg of arcToSegments({ ...a, layer })) tracks.push(seg);
   });
 
-  const vias = (raw.vias || []).map((v, i) => ({
+  const vias = (source.vias || []).map((v, i) => ({
     netName: typeof v.netName === 'string' ? v.netName : '',
     x: requireFiniteNumber(v.x, `vias[${i}].x`),
     y: requireFiniteNumber(v.y, `vias[${i}].y`),
   }));
+
+  return { tracks, vias };
+}
+
+// 板级模型：铜层直线段（含圆弧离散）+ 过孔 + 板框包围盒。
+async function readBoard(sessionId) {
+  const raw = await invokeCode(sessionId, BOARD_CODE, undefined, 'readBoard');
+  if (!raw || typeof raw !== 'object') throw new Error('MODEL_SHAPE: readBoard 的返回值必须是对象');
+  if (!raw.boardOutline) {
+    throw new Error('BOARD_OUTLINE_MISSING: PCB 板框层（layer 11）没有图元，无法确定板框');
+  }
+
+  const { tracks, vias } = buildTracks(raw);
 
   const box = raw.boardOutline;
   const boardOutline = {
@@ -589,6 +604,7 @@ module.exports = {
   assertModelShape,
   requireFiniteNumber,
   arcToSegments,
+  buildTracks,
   resolveProjectPath,
   isCopperLayer,
   PROJECT_EXTENSIONS,
