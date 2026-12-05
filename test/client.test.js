@@ -125,19 +125,20 @@ test('assertSupported 对 4.1.126 与更高版本静默通过', () => {
 // 客户端检测（不 skip：本机必须探测成功；探测失败时只校验形状）
 // ---------------------------------------------------------------------------
 
-test('detectCli 返回合法环境描述（本机应拿到 4.1.126 / lceda-pro）', async () => {
+test('detectCli 返回合法环境描述（版本只校验 x.y.z，不绑定本机版本）', async () => {
   const env = await clientEnv();
   assert.equal(typeof env.executable, 'string');
   assert.equal(typeof env.ok, 'boolean');
-  if (!env.ok) {
+  if (env.ok) {
+    assert.ok(['lceda-pro', 'easyeda-pro'].includes(env.distribution));
+    // 只要求格式合法：4.1.94~4.1.126 的 warn 区版本也是可用客户端，不能在这写死 4.1.126。
+    assert.match(env.version, /^\d+\.\d+\.\d+$/);
+    assert.match(env.executable, /lceda-pro/i);
+  } else {
+    // 客户端缺失时仍然要验点真东西：必须给出非空的失败原因。
     assert.equal(typeof env.reason, 'string');
-    return;
+    assert.ok(env.reason.length > 0, 'ok:false 时必须说明探测失败原因');
   }
-  assert.ok(['lceda-pro', 'easyeda-pro'].includes(env.distribution));
-  assert.match(env.version, /^\d+\.\d+\.\d+$/);
-  // 本机已安装 4.1.126 国内版；探测到即必须命中，否则说明探测顺序/正则有问题。
-  assert.equal(env.distribution, 'lceda-pro');
-  assert.equal(env.version, '4.1.126');
 });
 
 // ---------------------------------------------------------------------------
@@ -184,14 +185,8 @@ test('openProject 收到 ok:false 信封时抛 OPEN_FAILED', async (t) => {
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端，跳过真实命令测试');
   // 不存在的 .eprj3 会被当成空编辑器接受，必须用真正不被支持的文件类型触发 ok:false。
-  await assert.rejects(
-    () => openProject('E:/pcb/package.json', true),
-    (err) => {
-      assert.match(err.message, /OPEN_FAILED/);
-      assert.match(err.message, /unsupported file type/);
-      return true;
-    },
-  );
+  // 只断言我们的前缀，不锁 CLI 的英文文案（文案会变，ok:false 语义不会）。
+  await assert.rejects(() => openProject('E:/pcb/package.json', true), /^Error: OPEN_FAILED/);
 });
 
 test('会话生命周期：openProject 返回 sessionId，invoke 传对象 args，closeSession 收尾', async (t) => {
@@ -217,6 +212,12 @@ test('会话生命周期：openProject 返回 sessionId，invoke 传对象 args�
     assert.equal(r.value.echo.n, 7);
     assert.equal(r.value.echo.tag, 't3');
     assert.equal(r.value.marker, 'eco-copilot-t3');
+
+    // 超大 timeoutMs 必须夹取到 CLI 上界（86400000ms）；不夹取会被 Node 定时器溢出成假超时。
+    // 同时覆盖 args 传 undefined：不带 --args，__CLI__.args 为空对象。
+    const huge = await invoke(sessionId, codeFile, undefined, 1e12);
+    assert.equal(huge.ok, true, `超大 timeout 夹取后仍应完成：${JSON.stringify(huge.error)}`);
+    assert.deepEqual(huge.value.echo, {});
   } finally {
     if (sessionId) await closeSession(sessionId);
     fs.rmSync(codeFile, { force: true });

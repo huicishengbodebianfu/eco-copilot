@@ -36,26 +36,29 @@ function findOnPath() {
   return null;
 }
 
-// 返回 { executable } 或 { error }。环境变量一旦显式设置就只认它，不再回退，
-// 这样用 LCEDA_PRO_CLI=/nonexistent 可以确定性地模拟“客户端不可用”。
+// 返回 { executable } 或 { error }。严格按“有序探测”语义执行：
+// 任何一环失败（例如环境变量残留、指向已卸载的位置）都继续尝试后续候选，
+// 所有失败原因汇总进 error，而不是被第一个候选短路掉。
 function findExecutable() {
+  const problems = [];
+
   const configured = (process.env.LCEDA_PRO_CLI || '').trim();
   if (configured) {
     const p = toPosix(configured);
     if (existsSync(p)) return { executable: p };
-    return { error: `环境变量 LCEDA_PRO_CLI 指向的程序不存在：${p}` };
+    problems.push(`环境变量 LCEDA_PRO_CLI 指向的程序不存在：${p}`);
   }
 
   for (const candidate of STANDARD_INSTALL_PATHS) {
     if (existsSync(candidate)) return { executable: candidate };
   }
+  problems.push(`标准安装路径均不存在：${STANDARD_INSTALL_PATHS.join('、')}`);
 
   const onPath = findOnPath();
   if (onPath) return { executable: onPath };
+  problems.push('PATH 上没有 lceda-pro.exe');
 
-  return {
-    error: `未找到 lceda-pro：已尝试环境变量 LCEDA_PRO_CLI、${STANDARD_INSTALL_PATHS.join('、')} 与 PATH 上的 lceda-pro`,
-  };
+  return { error: `未找到 lceda-pro（${problems.join('；')}）` };
 }
 
 function runHelp(executable) {

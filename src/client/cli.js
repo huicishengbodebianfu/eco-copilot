@@ -11,6 +11,8 @@ const MAX_BUFFER = 16 * 1024 * 1024;
 // invoke 的 --timeout 是 CLI 自己的调用预算，spawn 超时要比它宽一点，
 // 让 CLI 先把 REQUEST_TIMEOUT 这个 JSON 信封吐回来，而不是被我们直接杀掉。
 const INVOKE_SPAWN_MARGIN_MS = 15000;
+// CLI 文档规定的 --timeout 合法区间上界（1-86400000ms）；超出会被 Node 定时器溢出成近似 1ms。
+const CLI_MAX_TIMEOUT_MS = 86400000;
 
 // 版本门分级：Source API / 官方 eprj3 skill 的下限与已验证版本。
 const MIN_SUPPORTED_VERSION = '4.1.94';
@@ -194,11 +196,15 @@ async function invoke(sessionId, codeFile, args, timeoutMs) {
     argv.push('--args', typeof args === 'string' ? args : JSON.stringify(args));
   }
 
-  const spawnTimeoutMs =
-    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs + INVOKE_SPAWN_MARGIN_MS : DEFAULT_TIMEOUT_MS;
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    argv.push('--timeout', String(timeoutMs));
+  // 按 CLI 文档的合法区间（1-86400000ms）夹取：越界值会让 Node 定时器溢出成近似 1ms，
+  // 表现为误导性的“立刻超时”，所以宁可按上界截断。
+  const budgetMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.floor(timeoutMs), CLI_MAX_TIMEOUT_MS) : null;
+  if (budgetMs !== null) {
+    argv.push('--timeout', String(budgetMs));
   }
+
+  const spawnTimeoutMs = budgetMs === null ? DEFAULT_TIMEOUT_MS : Math.min(budgetMs + INVOKE_SPAWN_MARGIN_MS, CLI_MAX_TIMEOUT_MS + INVOKE_SPAWN_MARGIN_MS);
 
   return run(argv, { timeoutMs: spawnTimeoutMs });
 }
