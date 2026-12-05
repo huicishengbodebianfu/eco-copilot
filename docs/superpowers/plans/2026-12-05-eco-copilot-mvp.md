@@ -636,7 +636,7 @@ git commit -m "feat(plan): 变更计划加载与校验，可录制回放"
 ```js
 test('TC1 同引脚号集合换型：身份与坐标全保，PCB 不动', async () => {
   const work = copyDir('fixtures/board', '.tmp/tc1');
-  const before = snapshot(work, '.tmp/tc1-before.json');
+  const before = await snapshot(work, '.tmp/tc1-before.json');   // snapshot 是 async，必须 await
   const sid = await openProject(work + '/R1Spike.eprj3', true);
   const identity = await readIdentity(sid);
   const u1 = await readComponent(sid, identity, 'U1');
