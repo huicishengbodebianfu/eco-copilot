@@ -523,6 +523,29 @@ function translateSessionFailure(raw, context) {
   return failure(code, message, { before, after: before, stage });
 }
 
+/**
+ * 会话调用在传输层失败（invoke 超时 / 通道异常）→ 对外错误。
+ * 这种失败可能发生在 `replace` 已提交之后、落盘之前：磁盘哈希可能仍是 `before`，
+ * 因此**不能**用 `after !== before` 判断是否需要回滚 —— 一律按"是否已生效未知"处理。
+ * 导出以便离线回归（不碰客户端）。
+ * @param {Error} error invokeCode 抛出的错误
+ * @param {{before: string, hashFn: (sheetFile: string) => string, sheetFile: string}} context
+ */
+function buildTransportFailure(error, context) {
+  const before = context ? context.before : undefined;
+  const after = safeHash(context && context.hashFn, context && context.sheetFile);
+  const message = String((error && error.message) || error);
+  const err = failure('REPLACE_FAILED', `换件调用在会话内失败（可能已部分写入，是否已生效未知）：${message}`, {
+    cause: error,
+    before,
+    after,
+    appliedUnknown: true,
+    rollbackRequired: true,
+  });
+  err.rollbackHint = 'sch_Document 没有命令组事务；传输失败无法确认换件/落盘是否已生效，请按改前快照回滚';
+  return err;
+}
+
 // ---------------------------------------------------------------------------
 // 对外接口
 // ---------------------------------------------------------------------------
@@ -632,8 +655,9 @@ async function guardedReplace(options) {
       'guardedReplace',
     );
   } catch (e) {
-    const after = safeHash(hashFn, sheetFile);
-    throw postWriteFailure('REPLACE_FAILED', `换件调用在会话内失败：${e.message}`, { before, after, cause: e });
+    // 会话调用在传输层失败：可能 replace 已提交但还没落盘，after 可能等于 before。
+    // 结论必须与 remapNets 的传输分支一致：按"是否已生效未知"要求快照回滚。
+    throw buildTransportFailure(e, { before, hashFn, sheetFile });
   }
 
   if (!raw || raw.ok !== true) {
@@ -800,6 +824,7 @@ module.exports = {
   syncPcb,
   readTargetPinNumbers,
   translateSessionFailure,
+  buildTransportFailure,
   COMMAND_GROUP_SUPPORT,
   INVOKE_TIMEOUT_MS,
 };

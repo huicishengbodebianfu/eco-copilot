@@ -22,6 +22,7 @@ const {
   syncPcb,
   readTargetPinNumbers,
   translateSessionFailure,
+  buildTransportFailure,
 } = require('../src/execute/replace');
 const { detectCli, doctor, openProject, closeSession, invoke } = require('../src/client/cli');
 const { readIdentity, readComponent } = require('../src/model/project');
@@ -444,6 +445,36 @@ test('写后失败映射：read-after / pins-after / canvas-consistency 必须�
   );
   assert.equal(preWrite.after, 'BEFORE-HASH');
   assert.equal(preWrite.rollbackRequired, undefined);
+});
+
+test('写后传输失败：即使 after 与 before 相同，也必须标记 appliedUnknown 与 rollbackRequired', () => {
+  const sheetFile = 'sch/S1/P1.esch2';
+  // invokeCode 在 replace 之后、落盘之前超时：磁盘哈希可能仍是 before。
+  const same = buildTransportFailure(new Error('invoke timed out after 180000ms'), {
+    before: 'SAME-HASH',
+    hashFn: (file) => {
+      assert.equal(file, sheetFile);
+      return 'SAME-HASH';
+    },
+    sheetFile,
+  });
+  assert.equal(same.code, 'REPLACE_FAILED');
+  assert.equal(same.before, 'SAME-HASH');
+  assert.equal(same.after, 'SAME-HASH', '磁盘看起来没变，但写可能已在队列里');
+  assert.equal(same.rollbackRequired, true, '不能因为 before === after 就判断无需回滚');
+  assert.equal(same.appliedUnknown, true);
+  assert.match(same.message, /可能已部分写入/);
+  assert.ok(same.rollbackHint);
+
+  // 哈希确实变了时结论不变（回滚要求不依赖哈希）。
+  const changed = buildTransportFailure(new Error('channel closed'), {
+    before: 'BEFORE-HASH',
+    hashFn: () => 'AFTER-HASH',
+    sheetFile,
+  });
+  assert.equal(changed.after, 'AFTER-HASH');
+  assert.equal(changed.rollbackRequired, true);
+  assert.equal(changed.appliedUnknown, true);
 });
 
 // ---------------------------------------------------------------------------
