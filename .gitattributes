@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.esch2 text eol=lf
+*.epcb2 text eol=lf
+*.epan2 text eol=lf
+*.ecfg  text eol=lf
+*.eprj3 text eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+*.pdf binary

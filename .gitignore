@@ -5,3 +5,5 @@ _setup/
 node_modules/
 .tmp/
 .superpowers/
+_probe/
+.scratch/
