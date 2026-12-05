@@ -123,10 +123,12 @@ test('parseRecord 对缺尾管道或非 JSON 返回 null', () => {
   assert.equal(parseRecord('not json||{}|'), null);
 });
 
-test('semanticHashOfFile 忽略 ticket 与 DOCHEAD 的 version', () => {
-  const a = '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1}|' +
-            '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"version":1}|';
-  const b = '{"type":"DOCHEAD","ticket":99,"id":"DOCHEAD"}||{"version":7}|' +
+test('semanticHashOfFile 忽略 ticket、DOCHEAD 差异与记录顺序', () => {
+  // 每条记录必须以 \n 分隔；少了 \n 整串会被当成一条无法解析的记录，
+  // 两边都哈希空串，断言就变成空断言（初版计划即栽在此处）。
+  const a = '{"type":"LINE","ticket":1,"id":"a1"}||{"startX":1}|\n' +
+            '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"version":1,"updateTime":1}|';
+  const b = '{"type":"DOCHEAD","ticket":99,"id":"DOCHEAD"}||{"version":7,"updateTime":2}|\n' +
             '{"type":"LINE","ticket":42,"id":"a1"}||{"startX":1}|';
   assert.equal(semanticHashOfFile(a), semanticHashOfFile(b));
 });
