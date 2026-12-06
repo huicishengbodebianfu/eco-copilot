@@ -28,7 +28,9 @@ TC1 换型计划：`target.designator = "U1"`，换到 `MCU8B_SO8`，`remap` 为
 
 `loadPlan` / `validatePlan` 失败一律抛 `PlanError`，消息前缀即错误码：
 
-- `PLAN_NOT_FOUND: …` —— 文件不存在
+- `PLAN_NOT_FOUND: …` —— 文件不存在（`ENOENT` / `ENOTDIR`）
+- `PLAN_READ_FAILED: …` —— 路径存在但读不出内容：传了目录（`EISDIR`）、权限不足（`EACCES`）等。
+  刻意与 `PLAN_NOT_FOUND` 分开，避免权限问题被误判成「文件不存在」，也避免被当成计划内容非法
 - `INVALID_PLAN: JSON 解析失败 …` —— 文件存在但不是合法 JSON
 - `INVALID_PLAN: <字段路径> …` —— 结构或取值不合法，字段路径会定位到具体位置，例如
   `INVALID_PLAN: remap[1].fromPinNumber "99" 不在该器件的引脚号集合内（可用: 1,2,3）`

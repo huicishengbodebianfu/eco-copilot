@@ -176,6 +176,75 @@ test('三种失败互不混淆：文件不存在 / JSON 非法 / 校验不过', 
   }
 });
 
+test('读目录抛 PLAN_READ_FAILED，不冒充 PLAN_NOT_FOUND', () => {
+  const dir = tmpDir();
+  try {
+    assert.throws(
+      () => loadPlan(dir),
+      (err) => {
+        assert.ok(err instanceof PlanError);
+        assert.equal(err.code, 'PLAN_READ_FAILED');
+        assert.match(err.message, /^PLAN_READ_FAILED: 无法读取计划文件: /);
+        // 目录读取在 Node 上是稳定的 EISDIR
+        assert.match(err.message, /EISDIR/);
+        // 交叉断言：既不能退化成“文件不存在”，也不能被当成计划内容不合法
+        assert.notEqual(err.code, 'PLAN_NOT_FOUND');
+        assert.doesNotMatch(err.message, /PLAN_NOT_FOUND/);
+        assert.doesNotMatch(err.message, /INVALID_PLAN/);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('从文件加载非空 remap：顺序保留、额外字段被丢弃、两次指纹一致', () => {
+  const dir = tmpDir();
+  try {
+    const file = writeTmp(
+      dir,
+      'with-remap.json',
+      JSON.stringify({
+        version: 7, // 未声明的根级字段：应被 canonicalize 丢弃
+        intent: 'TC1：U1 换型 MCU8B_SO8 并显式重映射 2 个引脚',
+        target: { designator: 'U1', to: { name: 'MCU8B_SO8', libraryUuid: 'project' } },
+        remap: [
+          { fromPinNumber: '3', net: 'GND', note: '未声明字段，应被丢弃' },
+          { fromPinNumber: '1', net: 'VCC', note: '未声明字段，应被丢弃' },
+        ],
+        expectations: {
+          allowNetChanges: false,
+          preserveCoords: true,
+          preservePrimitiveId: true,
+          preserveDesignator: true,
+        },
+      }),
+    );
+
+    const p = loadPlan(file);
+    // 顺序按文件顺序保留（'3' 在 '1' 前，说明没有排序/重排）
+    assert.deepEqual(p.remap, [
+      { fromPinNumber: '3', net: 'GND' },
+      { fromPinNumber: '1', net: 'VCC' },
+    ]);
+    assert.deepEqual(
+      p.remap.map((entry) => Object.keys(entry)),
+      [
+        ['fromPinNumber', 'net'],
+        ['fromPinNumber', 'net'],
+      ],
+    );
+    assert.equal('version' in p, false);
+    // 落盘路径上的 canonicalize 是确定性的
+    assert.equal(JSON.stringify(loadPlan(file)), JSON.stringify(p));
+    // 归一化后的计划仍可通过带引脚集合的完整校验
+    assert.doesNotThrow(() => validatePlan(p, { pinNumbers: ['1', '2', '3'] }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('加载结果键序稳定，与源文件键序无关', () => {
   const dir = tmpDir();
   try {
