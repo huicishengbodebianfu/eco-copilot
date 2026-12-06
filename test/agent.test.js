@@ -12,6 +12,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const { generatePlan, buildPrompt, PROMPT_VERSION } = require('../src/agent/plan');
+const { main: cliMain } = require('../scripts/agent-plan');
 const { PRESETS, resolveProvider } = require('../src/agent/providers');
 const { validatePlan } = require('../src/plan/planner');
 
@@ -78,6 +79,20 @@ async function captureError(fn) {
     return err;
   }
   assert.fail('预期抛错，实际没有抛错');
+}
+
+/** CLI 输出收集器，替代 process.stdout / stderr。 */
+function textSink() {
+  let value = '';
+  return {
+    write(chunk) {
+      value += String(chunk);
+      return true;
+    },
+    get text() {
+      return value;
+    },
+  };
 }
 
 // 1. 请求形状
@@ -288,8 +303,8 @@ test('HTTP 非 2xx：抛 MODEL_HTTP_ERROR，信息含状态码与响应体片段
   assert.equal(stub.calls.length, 1, 'HTTP 错误不做重试');
 });
 
-// 10. 密钥不泄漏：让 6 条以上错误路径带 sk-SECRET-XXXX 哨兵穿透
-test('密钥不泄漏：6 条错误路径的消息/错误对象均不含哨兵', async () => {
+// 10. 密钥不泄漏：让 8 条错误路径带 sk-SECRET-XXXX 哨兵穿透（含 URL 面）
+test('密钥不泄漏：8 条错误路径的消息/错误对象均不含哨兵', async () => {
   const cases = [];
   const add = (name, run) => cases.push({ name, run });
 
@@ -361,17 +376,52 @@ test('密钥不泄漏：6 条错误路径的消息/错误对象均不含哨兵',
     });
   });
 
-  add('自定义 baseUrl 缺 model 的配置错误含 key', async () => {
+  add('自定义 baseUrl 含 key 时网络异常消息不含 key', async () => {
+    const stub = stubFetch([
+      () => {
+        throw new Error('connect refused');
+      },
+    ]);
     return generatePlan({
       intent: VALID_PLAN.intent,
       modelSummary: MODEL_SUMMARY,
-      baseUrl: `https://example.invalid/${SENTINEL}`,
+      baseUrl: `https://gw.example.invalid/${SENTINEL}/v1`,
+      model: 'gateway-model',
       apiKey: SENTINEL,
-      fetchImpl: async () => chatRes(JSON.stringify(VALID_PLAN)),
+      fetchImpl: stub.fn,
     });
   });
 
-  assert.equal(cases.length >= 6, true);
+  add('自定义 baseUrl 含 key 时 HTTP 错误消息不含 key', async () => {
+    const stub = stubFetch([() => rawRes(502, 'bad gateway')]);
+    return generatePlan({
+      intent: VALID_PLAN.intent,
+      modelSummary: MODEL_SUMMARY,
+      baseUrl: `https://gw.example.invalid/${SENTINEL}/v1`,
+      model: 'gateway-model',
+      apiKey: SENTINEL,
+      fetchImpl: stub.fn,
+    });
+  });
+
+  add('自定义 baseUrl 含 key 时超时消息不含 key', async () => {
+    const stub = stubFetch([
+      () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      },
+    ]);
+    return generatePlan({
+      intent: VALID_PLAN.intent,
+      modelSummary: MODEL_SUMMARY,
+      baseUrl: `https://gw.example.invalid/${SENTINEL}/v1`,
+      model: 'gateway-model',
+      apiKey: SENTINEL,
+      timeoutMs: 30,
+      fetchImpl: stub.fn,
+    });
+  });
+
+  assert.equal(cases.length >= 8, true);
 
   for (const item of cases) {
     const err = await captureError(item.run);
@@ -397,7 +447,7 @@ test('密钥不泄漏：6 条错误路径的消息/错误对象均不含哨兵',
       target: { ...VALID_PLAN.target, to: { libraryUuid: 'uuid-x', name: SENTINEL } },
     };
     const stub = stubFetch([() => chatRes(JSON.stringify(echoedPlan))]);
-    await generatePlan({
+    const returned = await generatePlan({
       intent: VALID_PLAN.intent,
       modelSummary: MODEL_SUMMARY,
       provider: 'deepseek',
@@ -405,8 +455,23 @@ test('密钥不泄漏：6 条错误路径的消息/错误对象均不含哨兵',
       recordPath,
       fetchImpl: stub.fn,
     });
+    assert.equal(returned.target.to.name, SENTINEL, '库返回值保持原样，脱敏只发生在录制/CLI 出口');
     const raw = fs.readFileSync(recordPath, 'utf8');
     assert.ok(!raw.includes(SENTINEL), '录制文件不得包含密钥哨兵');
+
+    // 带凭据的网关地址不能落进 record.baseUrl
+    const recordUrlPath = path.join(dir, 'nested', 'record-baseurl.json');
+    await generatePlan({
+      intent: VALID_PLAN.intent,
+      modelSummary: MODEL_SUMMARY,
+      baseUrl: `https://gw.example.invalid/${SENTINEL}/v1`,
+      model: 'gateway-model',
+      apiKey: SENTINEL,
+      recordPath: recordUrlPath,
+      fetchImpl: stubFetch([() => chatRes(JSON.stringify(VALID_PLAN))]).fn,
+    });
+    const rawUrlRecord = fs.readFileSync(recordUrlPath, 'utf8');
+    assert.ok(!rawUrlRecord.includes(SENTINEL), '录制文件 baseUrl 不得包含密钥哨兵');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -544,4 +609,59 @@ test('scripts/agent-plan.js --help：不依赖 key 直接打印用法', () => {
   assert.match(result.stdout, /--record/);
   assert.match(result.stdout, /用法|Usage/);
   assert.match(result.stdout, /ECO_MODEL_API_KEY/);
+});
+
+// 16. CLI 出口脱敏：stdout / --out / stderr / record 四处都不含哨兵
+test('CLI：模型与 baseUrl 回显 key 时，stdout/--out/stderr/record 均脱敏', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eco-agent-cli-redact-'));
+  const outPath = path.join(dir, 'out', 'plan.json');
+  const recordPath = path.join(dir, 'record', 'exchange.json');
+  try {
+    const echoedPlan = {
+      ...VALID_PLAN,
+      target: { ...VALID_PLAN.target, to: { libraryUuid: 'uuid-x', name: SENTINEL } },
+    };
+    const stub = stubFetch([() => chatRes(JSON.stringify(echoedPlan))]);
+    const stdout = textSink();
+    const stderr = textSink();
+    const env = { ...process.env, ECO_MODEL_API_KEY: SENTINEL };
+
+    const code = await cliMain(
+      [
+        '--intent', VALID_PLAN.intent,
+        '--provider', 'deepseek',
+        '--base-url', `https://gw.example.invalid/${SENTINEL}/v1`,
+        '--model', 'gateway-model',
+        '--pin-numbers', '1,2,3',
+        '--out', outPath,
+        '--record', recordPath,
+      ],
+      { env, stdout, stderr, fetchImpl: stub.fn },
+    );
+
+    assert.equal(code, 0, `CLI 应成功，stderr: ${stderr.text}`);
+    assert.match(stderr.text, /provider=deepseek/);
+    assert.match(stderr.text, /重试=否/);
+    assert.ok(!stdout.text.includes(SENTINEL), 'stdout 泄漏了哨兵');
+    assert.ok(!stderr.text.includes(SENTINEL), 'stderr 泄漏了哨兵');
+
+    const printed = JSON.parse(stdout.text);
+    assert.equal(printed.target.designator, 'U1');
+    assert.equal(printed.target.to.name, '[REDACTED]');
+
+    const outRaw = fs.readFileSync(outPath, 'utf8');
+    assert.ok(!outRaw.includes(SENTINEL), '--out 文件泄漏了哨兵');
+    assert.equal(JSON.parse(outRaw).target.to.name, '[REDACTED]');
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(outPath)).filter((name) => name.endsWith('.tmp')),
+      [],
+      '--out 不应残留 .tmp',
+    );
+
+    const recordRaw = fs.readFileSync(recordPath, 'utf8');
+    assert.ok(!recordRaw.includes(SENTINEL), 'record 泄漏了哨兵');
+    assert.equal(JSON.parse(recordRaw).baseUrl, 'https://gw.example.invalid/[REDACTED]/v1');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -105,13 +105,13 @@ node scripts/agent-plan.js --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,
 node scripts/agent-plan.js --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,3 --record fixtures/agent/recorded-deepseek.json
 ```
 
-`--record` 写出 `{ provider, model, baseUrl, promptVersion, synthetic, attempts, request, response, plan, createdAt }`；`request` / `response` 不含任何请求头，body 中若出现 key 会被替换成 `[REDACTED]`。父目录不存在会自动创建，且用「先写 `.tmp` 再 rename」的原子写，中途失败不留半截 JSON。
+`--record` 写出 `{ provider, model, baseUrl, promptVersion, synthetic, attempts, request, response, plan, createdAt }`；`request` / `response` 不含任何请求头，`baseUrl` 与 `plan` 等字段中若出现 key 都会被替换成 `[REDACTED]`（因此 record 里的 plan 不等于库返回值；库返回值保持原样供调用方使用真实数据）。父目录不存在会自动创建，且用「先写 `.tmp` 再 rename」的原子写，中途失败不留半截 JSON。CLI 的 stdout 与 `--out` 落盘同样先脱敏。
 
-**测试与样例。** `test/agent.test.js` 的 15 条用例全部注入 `fetchImpl` 打桩，默认 `npm test` **零网络请求**。`fixtures/agent/sample-exchange.json` 是同一打桩路径产出的样例，显式标 `"synthetic": true`，**不是真实厂商验证记录**。要拿模型兼容性加分，需用真实 key 按上面的录制命令对每家跑一次并提交记录；本任务没有做这件事，所以 A13 记为「部分达成」。
+**测试与样例。** `test/agent.test.js` 的 16 条用例全部注入 `fetchImpl` 打桩，默认 `npm test` **零网络请求**。`fixtures/agent/sample-exchange.json` 是同一打桩路径产出的样例，显式标 `"synthetic": true`，**不是真实厂商验证记录**。要拿模型兼容性加分，需用真实 key 按上面的录制命令对每家跑一次并提交记录；本任务没有做这件事，所以 A13 记为「部分达成」。
 
 **默认跑的真实结果**（本机实测，2026-12-06）：
 
-- `npm test` → **140 tests / 117 pass / 0 fail / 23 skipped，exit 0，本机 2.9–4.1s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。新增的 `test/agent.test.js` 15 条全部打桩，零网络请求。
+- `npm test` → **141 tests / 118 pass / 0 fail / 23 skipped，exit 0，本机 2.8–6.0s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。新增的 `test/agent.test.js` 16 条全部打桩，零网络请求。
 - `npm run e2e` → **5 tests / 2 pass / 0 fail / 3 skipped，exit 0**。2 条 pass 是 TC3 的两条不碰客户端的契约正控；3 条 skip 是三个真会话案例。
 
 ### 真会话门控（两套变量，互不替代）
@@ -178,7 +178,7 @@ npm run test:real             # 两个变量都置 1 后再跑这个入口
 | A10 | 报告可审计 | ECO 报告含改前/改后对照、每步 API 原始信封、四项验证结论 | 人工阅读 + 日志核对 | **部分达成** | 报告渲染改前/改后、未验证项、复验局限，但"每步 API 原始信封"**没有交付物**：记录器只在测试侧（`test/e2e/_helpers.js`），全仓无 `run-log.jsonl` |
 | A11 | 版本锁定 | 三段分级：`<4.1.94` **拒绝执行并提示**；`4.1.94 ≤ v < 4.1.126` **警告后继续**（该区间官方 eprj3 skill 已支持，但本项目未验证）；`≥4.1.126` 静默通过 | 版本探测用例（三档各有断言） | **已达成** | 实测：4.1.125 只 warn（`test/client.test.js` 用例断言）；< 4.1.94 抛错拒绝；≥ 4.1.126 静默通过。版本门已接进 `resolveExecutable`（每次真实调用前校验），不再只是"测试里调用" |
 | A12 | 可复现 | 3 个测试案例在干净环境按 README 一键跑通 | 从零复跑 | **部分达成** | 默认 `npm test` 全绿且零客户端进程；真会话 e2e 需门控变量手动跑；测试文件已串行（`--test-concurrency=1`） |
-| A13 | 模型接入（AI Agent 赛道） | 至少接入 1 家模型，可交互生成变更计划 | 仓库内检索模型调用 + 按录制脚本试跑真实端点 | **部分达成** | 已实现 `src/agent/{providers,plan}.js` 与 `scripts/agent-plan.js`：OpenAI 兼容一次性生成计划，经 `validatePlan` 校验、失败把错误原文回喂重试一次；`test/agent.test.js` 15 条打桩单测（默认零网络）。**尚无真实厂商实测记录**：`fixtures/agent/sample-exchange.json` 是打桩产物（`synthetic: true`）；兼容性加分需按 §5「模型接入」对每家真实跑一次并提交 `--record` 记录 |
+| A13 | 模型接入（AI Agent 赛道） | 至少接入 1 家模型，可交互生成变更计划 | 仓库内检索模型调用 + 按录制脚本试跑真实端点 | **部分达成** | 已实现 `src/agent/{providers,plan}.js` 与 `scripts/agent-plan.js`：OpenAI 兼容一次性生成计划，经 `validatePlan` 校验、失败把错误原文回喂重试一次；`test/agent.test.js` 16 条打桩单测（默认零网络）。**尚无真实厂商实测记录**：`fixtures/agent/sample-exchange.json` 是打桩产物（`synthetic: true`）；兼容性加分需按 §5「模型接入」对每家真实跑一次并提交 `--record` 记录 |
 
 统计：**已达成 4 条（A2/A4/A5/A11），部分达成 8 条（A1/A3/A6/A8/A9/A10/A12/A13），未达成 1 条（A7）**。
 

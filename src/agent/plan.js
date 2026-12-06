@@ -192,11 +192,12 @@ function writeJsonAtomic(file, data) {
   }
 }
 
-function resolveApiKey(apiKey) {
+function resolveApiKey(apiKey, env) {
   const fromOption = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (fromOption) return fromOption;
-  const fromEnv = typeof process.env.ECO_MODEL_API_KEY === 'string'
-    ? process.env.ECO_MODEL_API_KEY.trim()
+  const source = env || process.env;
+  const fromEnv = typeof source.ECO_MODEL_API_KEY === 'string'
+    ? source.ECO_MODEL_API_KEY.trim()
     : '';
   return fromEnv;
 }
@@ -220,6 +221,7 @@ function normalizeInteger(value, fallback, name) {
  * @param {string} [opts.baseUrl] 覆盖预设的接口地址
  * @param {string} [opts.model] 覆盖预设的模型名
  * @param {string} [opts.apiKey] 缺省读 ECO_MODEL_API_KEY
+ * @param {object} [opts.env] 读取 key 的环境变量来源（默认 process.env，便于测试注入）
  * @param {Function} [opts.fetchImpl] 注入 fetch（测试打桩用）
  * @param {number} [opts.temperature=0]
  * @param {number} [opts.timeoutMs=60000]
@@ -243,7 +245,7 @@ async function generatePlan(opts) {
     model: options.model,
   });
 
-  const secret = resolveApiKey(options.apiKey);
+  const secret = resolveApiKey(options.apiKey, options.env);
   if (!secret) {
     throw new AgentError(
       'MODEL_CONFIG_MISSING',
@@ -275,6 +277,8 @@ async function generatePlan(opts) {
   const pinNumbers = options.pinNumbers;
 
   const url = `${resolved.baseUrl}/chat/completions`;
+  // 带凭据的网关可能把 token 放在路径或 query 里；错误信息只使用脱敏后的 URL。
+  const safeUrl = redactText(url, secret);
   const totalAttempts = maxRetries + 1;
 
   let lastError = null;
@@ -306,7 +310,7 @@ async function generatePlan(opts) {
       const detail = redactText(err && err.message ? err.message : String(err), secret);
       throw new AgentError(
         'MODEL_HTTP_ERROR',
-        `模型${kind}（timeoutMs=${timeoutMs}ms，${url}）：${detail}`,
+        `模型${kind}（timeoutMs=${timeoutMs}ms，${safeUrl}）：${detail}`,
       );
     }
 
@@ -316,7 +320,7 @@ async function generatePlan(opts) {
       const snippet = redactText(clipSnippet(rawSnippet), secret);
       throw new AgentError(
         'MODEL_HTTP_ERROR',
-        `模型接口返回 HTTP ${status}（${url}）${snippet ? `：${snippet}` : ''}`,
+        `模型接口返回 HTTP ${status}（${safeUrl}）${snippet ? `：${snippet}` : ''}`,
       );
     }
 
@@ -377,10 +381,12 @@ async function generatePlan(opts) {
     }
 
     if (options.recordPath) {
+      // 注意：record 里的 plan / baseUrl 等字段经过脱敏，因此不等于 generatePlan 的返回值；
+      // 返回值保持原样，调用方要能拿到模型给出的真实数据。这是保真度与安全的取舍。
       const record = {
-        provider: resolved.name,
-        model: resolved.model,
-        baseUrl: resolved.baseUrl,
+        provider: redactText(resolved.name, secret),
+        model: redactText(resolved.model, secret),
+        baseUrl: redactText(resolved.baseUrl, secret),
         promptVersion: PROMPT_VERSION,
         synthetic: options.synthetic === true,
         attempts: attempt + 1,
@@ -410,4 +416,12 @@ async function generatePlan(opts) {
   );
 }
 
-module.exports = { buildPrompt, generatePlan, PROMPT_VERSION, AgentError };
+module.exports = {
+  buildPrompt,
+  generatePlan,
+  PROMPT_VERSION,
+  AgentError,
+  redactText,
+  redactDeep,
+  writeJsonAtomic,
+};

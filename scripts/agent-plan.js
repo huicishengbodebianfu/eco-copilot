@@ -8,7 +8,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { generatePlan } = require('../src/agent/plan');
+const { generatePlan, redactDeep, redactText, writeJsonAtomic } = require('../src/agent/plan');
 const { resolveProvider } = require('../src/agent/providers');
 
 const VALUE_FLAGS = {
@@ -116,31 +116,28 @@ function readSummary(summaryPath) {
   }
 }
 
-function writePlanFile(outPath, plan) {
-  const target = path.resolve(outPath);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmp, target);
-}
-
-async function main(argv) {
+async function main(argv, deps) {
+  const io = deps || {};
+  const stdout = io.stdout || process.stdout;
+  const stderr = io.stderr || process.stderr;
+  const env = io.env || process.env;
+  const secret = typeof env.ECO_MODEL_API_KEY === 'string' ? env.ECO_MODEL_API_KEY.trim() : '';
   const parsed = parseArgs(argv);
 
   if (parsed.help) {
-    printUsage(process.stdout);
+    printUsage(stdout);
     return 0;
   }
   if (parsed.error) {
-    process.stderr.write(`错误：${parsed.error}\n\n`);
-    printUsage(process.stderr);
+    stderr.write(`错误：${parsed.error}\n\n`);
+    printUsage(stderr);
     return 2;
   }
 
   const options = parsed.options;
   if (!options.intent || !options.intent.trim()) {
-    process.stderr.write('错误：缺少 --intent。\n\n');
-    printUsage(process.stderr);
+    stderr.write('错误：缺少 --intent。\n\n');
+    printUsage(stderr);
     return 2;
   }
 
@@ -149,7 +146,7 @@ async function main(argv) {
     try {
       modelSummary = readSummary(options.summaryPath);
     } catch (err) {
-      process.stderr.write(`错误：${err.message}\n`);
+      stderr.write(`错误：${err.message}\n`);
       return 2;
     }
   }
@@ -170,24 +167,31 @@ async function main(argv) {
       baseUrl: options.baseUrl,
       model: options.model,
       recordPath: options.recordPath,
+      env,
+      fetchImpl: io.fetchImpl,
       onRetry: (info) => {
         retried = true;
-        process.stderr.write(`[重试 ${info.attempt}] ${info.reason}\n`);
+        stderr.write(`[重试 ${info.attempt}] ${info.reason}\n`);
       },
     });
 
+    // CLI 是面向终端/文件的出口：模型把 key 回显进合法 plan 时，打印与落盘一律脱敏。
+    // 库的 generatePlan 返回值保持原样，供调用方使用真实数据。
+    const safePlan = redactDeep(plan, secret);
     if (options.outPath) {
-      writePlanFile(options.outPath, plan);
+      writeJsonAtomic(options.outPath, safePlan);
     }
 
-    process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
-    process.stderr.write(
-      `provider=${resolved.name} model=${resolved.model} baseUrl=${resolved.baseUrl} 重试=${retried ? '是' : '否'}\n`,
+    stdout.write(`${JSON.stringify(safePlan, null, 2)}\n`);
+    stderr.write(
+      `provider=${redactText(resolved.name, secret)} model=${redactText(resolved.model, secret)} ` +
+        `baseUrl=${redactText(resolved.baseUrl, secret)} 重试=${retried ? '是' : '否'}\n`,
     );
     return 0;
   } catch (err) {
     const code = err && err.code ? err.code : 'UNKNOWN';
-    process.stderr.write(`错误 [${code}] ${err && err.message ? err.message : String(err)}\n`);
+    const message = redactText(err && err.message ? err.message : String(err), secret);
+    stderr.write(`错误 [${code}] ${message}\n`);
     return 1;
   }
 }
@@ -198,7 +202,11 @@ if (require.main === module) {
       process.exitCode = code;
     })
     .catch((err) => {
-      process.stderr.write(`错误 [UNKNOWN] ${err && err.message ? err.message : String(err)}\n`);
+      const secret = typeof process.env.ECO_MODEL_API_KEY === 'string'
+        ? process.env.ECO_MODEL_API_KEY.trim()
+        : '';
+      const message = redactText(err && err.message ? err.message : String(err), secret);
+      process.stderr.write(`错误 [UNKNOWN] ${message}\n`);
       process.exitCode = 1;
     });
 }
