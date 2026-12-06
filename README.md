@@ -37,7 +37,7 @@ EasyEDA Pro 4.1.126 已内置 rip-up & reroute、`RoutingNets`、`keepExisting` 
 - **v1 不含"引脚号集合不同"的换型。** `replace` 的容差判据是引脚号集合完全相等，脚数不同会 `REPLACE_REJECTED`；此时只能走"删了重建"，而重建会重排 `Unique ID`、切断与 PCB 的器件关联。这是产品边界，不是缺陷。
 - **不承诺 SPICE 仿真**（v1 范围外；设计文档 §2.2 已列为非目标）。
 - **不支持 Altium 工程导入**（客户端导入支持 KiCad/EAGLE/OrCAD/Allegro/PADS/Ltspice，不含 Altium）。
-- **v1 不接入大模型、不含交互模式。** 变更计划由人工编写或录制后加载（`src/plan/planner.js` 只做加载与校验）；"接入模型并可用"未达成，见限制 11 与 A13。
+- **v1 只做一次性模型接入，不做多轮编排。** 变更计划可由模型一次性生成（OpenAI 兼容协议，见 §5「模型接入」），生成结果必须通过 `validatePlan`；不做多轮对话、工具调用循环或 Agent 编排。无 key 时仍可用人工编写或录制回放的计划。
 
 ## 4. 环境要求
 
@@ -76,10 +76,42 @@ npm run e2e        # 端到端：默认只有不碰客户端的正控会跑
 | `npm run test:real` | `node --test --test-concurrency=1 test/*.test.js` | 真会话等价入口；**靠环境变量控制**，脚本里不写死 |
 | `npm run e2e` | `node --test --test-concurrency=1 test/e2e/*.test.js` | 三个测试案例 |
 | `npm run snapshot` | `node scripts/snapshot-cli.js` | 快照 / 语义哈希 CLI |
+| `npm run agent-plan` | `node scripts/agent-plan.js` | 模型接入 CLI：一次性生成变更计划（`--help` 不需要 key） |
+
+### 模型接入（一次性生成变更计划）
+
+给一句自然语言变更意图 + 工程模型摘要，调用一家 OpenAI 兼容端点，产出通过 `validatePlan` 的 `Plan`。一次请求一个计划，不做多轮对话、不做工具调用循环（设计文档 §2.2 对应条已同步）。
+
+**配 key。** key 只从环境变量读，唯一读取处是 `src/agent/plan.js`；不写进仓库、测试、fixture、录制文件、日志或错误信息。`--help` 与默认 `npm test` 都不需要 key。
+
+```powershell
+$env:ECO_MODEL_API_KEY = "<你的 key>"
+```
+
+**跑一次。**
+
+```powershell
+node scripts/agent-plan.js --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,3 --summary summary.json --out plan.json
+# 等价：npm run agent-plan -- --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,3
+```
+
+- `--summary` 是工程模型摘要 JSON（可选，缺省为空摘要）。`--provider` 缺省 `deepseek`；预设还有 `openai` / `moonshot` / `zhipu` / `dashscope` / `doubao` / `hunyuan` / `qianfan`，均按 OpenAI 兼容 chat completions 协议拼接 `{baseUrl}/chat/completions`。`--base-url` / `--model` 可覆盖预设。
+- stdout 打印计划 JSON，stderr 打印人读摘要（provider / model / 是否重试过）。
+- 首次输出解析失败或 `validatePlan` 不通过时，把**上一次的错误原文**回喂给模型重试一次（`maxRetries` 默认 1）；仍失败抛 `MODEL_VALIDATION_FAILED` / `MODEL_OUTPUT_INVALID`。无 key 时在**发请求前**抛 `MODEL_CONFIG_MISSING`，不消耗网络往返；超时（默认 60s，`AbortSignal.timeout`）归入 `MODEL_HTTP_ERROR` 并在消息里说明是超时。
+
+**录制可复现运行记录。**
+
+```powershell
+node scripts/agent-plan.js --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,3 --record fixtures/agent/recorded-deepseek.json
+```
+
+`--record` 写出 `{ provider, model, baseUrl, promptVersion, synthetic, attempts, request, response, plan, createdAt }`；`request` / `response` 不含任何请求头，body 中若出现 key 会被替换成 `[REDACTED]`。父目录不存在会自动创建，且用「先写 `.tmp` 再 rename」的原子写，中途失败不留半截 JSON。
+
+**测试与样例。** `test/agent.test.js` 的 15 条用例全部注入 `fetchImpl` 打桩，默认 `npm test` **零网络请求**。`fixtures/agent/sample-exchange.json` 是同一打桩路径产出的样例，显式标 `"synthetic": true`，**不是真实厂商验证记录**。要拿模型兼容性加分，需用真实 key 按上面的录制命令对每家跑一次并提交记录；本任务没有做这件事，所以 A13 记为「部分达成」。
 
 **默认跑的真实结果**（本机实测，2026-12-06）：
 
-- `npm test` → **125 tests / 102 pass / 0 fail / 23 skipped，exit 0，本机 1.5–6.7s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。
+- `npm test` → **140 tests / 117 pass / 0 fail / 23 skipped，exit 0，本机 2.9–4.1s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。新增的 `test/agent.test.js` 15 条全部打桩，零网络请求。
 - `npm run e2e` → **5 tests / 2 pass / 0 fail / 3 skipped，exit 0**。2 条 pass 是 TC3 的两条不碰客户端的契约正控；3 条 skip 是三个真会话案例。
 
 ### 真会话门控（两套变量，互不替代）
@@ -146,9 +178,9 @@ npm run test:real             # 两个变量都置 1 后再跑这个入口
 | A10 | 报告可审计 | ECO 报告含改前/改后对照、每步 API 原始信封、四项验证结论 | 人工阅读 + 日志核对 | **部分达成** | 报告渲染改前/改后、未验证项、复验局限，但"每步 API 原始信封"**没有交付物**：记录器只在测试侧（`test/e2e/_helpers.js`），全仓无 `run-log.jsonl` |
 | A11 | 版本锁定 | 三段分级：`<4.1.94` **拒绝执行并提示**；`4.1.94 ≤ v < 4.1.126` **警告后继续**（该区间官方 eprj3 skill 已支持，但本项目未验证）；`≥4.1.126` 静默通过 | 版本探测用例（三档各有断言） | **已达成** | 实测：4.1.125 只 warn（`test/client.test.js` 用例断言）；< 4.1.94 抛错拒绝；≥ 4.1.126 静默通过。版本门已接进 `resolveExecutable`（每次真实调用前校验），不再只是"测试里调用" |
 | A12 | 可复现 | 3 个测试案例在干净环境按 README 一键跑通 | 从零复跑 | **部分达成** | 默认 `npm test` 全绿且零客户端进程；真会话 e2e 需门控变量手动跑；测试文件已串行（`--test-concurrency=1`） |
-| A13 | 模型接入（AI Agent 赛道） | 至少接入 1 家模型，可交互生成变更计划 | 仓库内检索模型调用 + 试跑交互模式 | **未达成** | 分支内无任何模型调用；`src/plan/planner.js` 仅加载/校验冻结计划，"交互生成计划"不存在（v1 不实现，见限制 11） |
+| A13 | 模型接入（AI Agent 赛道） | 至少接入 1 家模型，可交互生成变更计划 | 仓库内检索模型调用 + 按录制脚本试跑真实端点 | **部分达成** | 已实现 `src/agent/{providers,plan}.js` 与 `scripts/agent-plan.js`：OpenAI 兼容一次性生成计划，经 `validatePlan` 校验、失败把错误原文回喂重试一次；`test/agent.test.js` 15 条打桩单测（默认零网络）。**尚无真实厂商实测记录**：`fixtures/agent/sample-exchange.json` 是打桩产物（`synthetic: true`）；兼容性加分需按 §5「模型接入」对每家真实跑一次并提交 `--record` 记录 |
 
-统计：**已达成 4 条（A2/A4/A5/A11），部分达成 7 条（A1/A3/A6/A8/A9/A10/A12），未达成 2 条（A7/A13）**。
+统计：**已达成 4 条（A2/A4/A5/A11），部分达成 8 条（A1/A3/A6/A8/A9/A10/A12/A13），未达成 1 条（A7）**。
 
 ## 8. 已知限制
 
@@ -164,7 +196,7 @@ npm run test:real             # 两个变量都置 1 后再跑这个入口
 8. **原理图文档无命令组 API**（4.1.126 实测）。失败回退只能是补偿式的（关闭会话 → 用改前快照还原 → 重开），不是数据库式事务；v1 的执行层只返回 before/after 语义哈希与回滚提示，"从快照还原"这一步要调用方自己做，且必须保证关闭会话成功。
 9. **画布一致性屏障只有代码与文档依据。** 删掉它测试仍然通过（写后引脚读的是源数据层，本环境不会 stale）。
 10. **真会话测试的不稳定性与门控。** 默认全部 skip，需要 `ECO_REAL_SESSION` / `ECO_VERIFY_REAL` 两套变量；`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条都已在其开头门控（skip 先于任何 `detectCli()` / `openProject` / 等待），所以默认 `npm test` **零 spawn**。开门控后即使用 `--test-concurrency=1` 让测试文件串行，仍会撞共享客户端争用，建议一次只跑一个真会话文件。
-11. **v1 未接入任何大模型，也没有交互模式。** AI Agent 赛道要求的"接入模型并可用"**尚未满足**。当前的变更计划由人工编写或录制后加载（`src/plan/planner.js` 只负责加载与校验）。不要读成"已接入"：`src/` 里没有任何模型 provider / SDK / HTTP 调用。
+11. **模型接入是一次性的，且尚无真实厂商实测记录。** 一次请求生成一个计划，解析/校验失败把错误原文回喂重试一次；不做多轮对话、工具调用循环或 Agent 编排。默认 `npm test` 里所有模型用例都注入 `fetchImpl` 打桩，零网络请求；`fixtures/agent/sample-exchange.json` 明确标 `"synthetic": true`，不能当作真实厂商兼容性验证。真实端点是否兼容（响应格式、`response_format` 支持度、限流）**未实测**，A13 据此记为「部分达成」；要对每家跑通并录制，见 §5「模型接入」。
 12. **v1 不调用布线引擎。** `src/` 里没有 `autoRouting` / `RoutingNets` / `keepExisting` / `engineConfig` 调用；改版后的铜线增补（含残线清理）由用户在客户端完成，预测器只回答"布不布得通"，不改铜。
 13. **多原理图 / 多图页工程会被拒绝读取。** `readProject` 只支持单原理图单图页；此前只取 `schematics[0].page[0]` 会静默读一半工程。v1 改为快速失败 `MODEL_UNSUPPORTED_MULTI_PAGE`，消息里列出发现的原理图名与图页名。
 
@@ -210,10 +242,12 @@ npm run test:real             # 两个变量都置 1 后再跑这个入口
 ## 11. 仓库结构
 
 ```text
-src/                    12 个模块，按层
+src/                    14 个模块，按层
 ├── snapshot.js             文档快照与语义哈希（ticket 无关化）
 ├── model/project.js        工程读取：器件 / 网络 / 引脚 / 板框
 ├── plan/planner.js         变更计划加载与校验（PlanError 错误码）
+├── agent/providers.js      模型厂商预设与配置解析
+├── agent/plan.js           一次性生成计划（validatePlan 校验 + 错误回喂重试）
 ├── feasibility/grid.js     栅格与障碍编码
 ├── feasibility/predict.js  布通性预测（只算不写）
 ├── client/detect.js        客户端探测（detectCli）
@@ -224,14 +258,16 @@ src/                    12 个模块，按层
 ├── verify/bom.js           BOM 差分
 └── eco/report.js           ECO 报告
 scripts/snapshot-cli.js 快照 CLI（npm run snapshot）
-test/                   11 个测试文件：8 个单元/集成（snapshot、feasibility-grid、
-                        feasibility、client、model、execute、bom、planner）+ 3 个 e2e
+scripts/agent-plan.js   模型接入 CLI（npm run agent-plan；--help 不需要 key）
+test/                   12 个测试文件：9 个单元/集成（snapshot、feasibility-grid、
+                        feasibility、client、model、execute、bom、planner、agent）+ 3 个 e2e
                         （tc1、tc2、tc3），另有 test/e2e/_helpers.js 共享夹具
 fixtures/
 ├── board/R1Spike.eprj3    基线工程：U1/U2/U3，32 引脚，4000×3000 mil 板框，
 │                          含一块可复现的 TC3_KEEPOUT 禁布区
 ├── mini/X.eprj3           最小工程夹具
 ├── plans/tc1-replace.json 冻结的换型计划（录制回放输入）
+├── agent/sample-exchange.json  打桩生成的模型交互样例（synthetic:true，非真实记录）
 └── bom-before.csv / bom-after.csv   BOM 差分夹具
 docs/specs/              立项设计文档（含 §6 验收基线与 §7 风险清单）
 docs/api/                客户端 API 摘录：proj / sch / pcb
