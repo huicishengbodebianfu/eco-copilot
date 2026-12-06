@@ -6,11 +6,16 @@
 //  - 纯逻辑（返回结构契约、坐标有限性校验、圆弧离散）永不 skip；
 //  - 需要嘉立创EDA客户端的用例在 detectCli().ok === false 时 t.skip 跳过，
 //    没装客户端的机器上 `npm test` 仍然全绿；
-//  - 同一个工程只 open 一次（open/close 会话各约数秒），用例共享同一个模型结果。
+//  - 同一个工程只 open 一次（open/close 会话各约数秒），用例共享同一个模型结果；
+//  - 绝对不原地 open fixtures/board（.eprj3 两向同步，客户端保存会把改动写回仓库），
+//    一律在 os.tmpdir() 下的拷贝上读，末尾用摘要断言仓库 fixture 未被回写。
 
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const {
   readProject,
@@ -26,6 +31,38 @@ const { detectCli, openProject, closeSession } = require('../src/client/cli');
 
 const FIXTURE_DIR = path.join(__dirname, '..', 'fixtures', 'board');
 
+// 复审修复 2：fixtures/board 是**提交进仓库**的基线工程，后面的端到端用例还要拿它当基准。
+// .eprj3 是两向同步的目录工程（编辑器保存会写盘、磁盘改动会被重新读取），所以
+// 绝不原地 open —— 一律先拷到 os.tmpdir() 下的临时目录，再在拷贝上读。
+// 清理沿用 test/execute.test.js 的既有约定：模块级 tempRoots + process.on('exit')。
+const tempRoots = [];
+
+process.on('exit', () => {
+  for (const root of tempRoots) {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {
+      /* 进程退出阶段清不掉也不影响结果 */
+    }
+  }
+});
+
+// 整个文件共用一份临时拷贝：客户端会对每个打开的 folder 挂文件监听，
+// 反复新建/删除临时工程会把监听拖垮（结论见 test/execute.test.js）。
+let tempProject = null;
+
+// 同步建好拷贝再返回；调用方拿到的一定是已经存在的目录。
+function tempFixtureDir() {
+  if (!tempProject) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'eco-copilot-model-'));
+    const dir = path.join(root, 'board');
+    fs.cpSync(FIXTURE_DIR, dir, { recursive: true });
+    tempRoots.push(root);
+    tempProject = { root, dir, projectFile: path.join(dir, 'R1Spike.eprj3') };
+  }
+  return tempProject;
+}
+
 // detectCli 会 spawn 一次 --help，测试内缓存。
 let cachedEnv = null;
 async function clientEnv() {
@@ -34,16 +71,49 @@ async function clientEnv() {
 }
 
 // readProject 一次打开工程约十秒，共享同一个 Promise；失败后清空以便重试。
+// 注意：拷贝必须先于 readProject 存在，readProject 打开的是临时拷贝而不是 fixtures/board。
 let modelPromise = null;
 function model() {
   if (!modelPromise) {
-    modelPromise = readProject(FIXTURE_DIR).catch((e) => {
+    const project = tempFixtureDir();
+    modelPromise = readProject(project.dir).catch((e) => {
       modelPromise = null;
       throw e;
     });
   }
   return modelPromise;
 }
+
+// ---------------------------------------------------------------------------
+// 闭环断言用：fixtures/board 的整目录摘要
+//
+// 相对路径 + 大小 + mtime + 内容 sha256 逐文件列出后再整体 sha256。
+// 客户端只要往仓库 fixture 里写过（哪怕是内容不变的 touch），摘要就会变。
+// ---------------------------------------------------------------------------
+
+function fixturesDigest() {
+  const lines = [];
+  const walk = (dir, prefix) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(full, rel);
+        continue;
+      }
+      const stat = fs.statSync(full);
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      lines.push(`${rel}\t${stat.size}\t${Math.round(stat.mtimeMs)}\t${hash}`);
+    }
+  };
+  walk(FIXTURE_DIR, '');
+  return crypto.createHash('sha256').update(lines.join('\n')).digest('hex');
+}
+
+// 模块加载时（任何用例跑之前）记下基线。
+const FIXTURES_DIGEST_BEFORE = fixturesDigest();
 
 // ---------------------------------------------------------------------------
 // 纯逻辑：readProject 的返回结构契约（完全不碰客户端）
@@ -323,7 +393,7 @@ test('单器件入口：readIdentity / readComponent / readPinGeometry 与批量
   const m = await model();
   const u1 = m.components.find((c) => c.designator === 'U1');
 
-  const sessionId = await openProject(path.join(FIXTURE_DIR, 'R1Spike.eprj3'), true);
+  const sessionId = await openProject(tempFixtureDir().projectFile, true);
   try {
     const identity = await readIdentity(sessionId);
     assert.equal(identity.schematicName, 'S1');
@@ -346,4 +416,29 @@ test('单器件入口：readIdentity / readComponent / readPinGeometry 与批量
   } finally {
     await closeSession(sessionId);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 闭环：本文件读完 fixture 之后，仓库里的 fixtures/board 必须一个字节都没变
+//
+// 这是对上面"只在 os.tmpdir() 拷贝上读"的自证：.eprj3 是两向同步的目录工程，
+// 一旦有人在仓库 fixture 上原地 open，客户端保存时就会把改动写回仓库，
+// 直接污染后续端到端用例的基线。摘要基线在模块加载时（任何 open 之前）记录，
+// 这里在所有真实读取都跑完之后重算。
+// ---------------------------------------------------------------------------
+
+test('闭环：读完 fixture 后仓库里的 fixtures/board 未被客户端回写', async (t) => {
+  const env = await clientEnv();
+  // 客户端可用时，先确保真实读取确实发生过（读取发生在临时拷贝上）。
+  if (env.ok) await model();
+
+  const after = fixturesDigest();
+  // 把两个摘要打进报告：相等才是"仓库 fixture 没被回写"的直接证据。
+  t.diagnostic(`fixtures/board digest before=${FIXTURES_DIGEST_BEFORE}`);
+  t.diagnostic(`fixtures/board digest after =${after}`);
+  assert.equal(
+    after,
+    FIXTURES_DIGEST_BEFORE,
+    `fixtures/board 在测试期间被改动了：before=${FIXTURES_DIGEST_BEFORE} after=${after}`,
+  );
 });
