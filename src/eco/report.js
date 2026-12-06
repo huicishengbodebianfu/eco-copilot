@@ -118,7 +118,8 @@ function planDeviations(netlist, plan) {
 
 /**
  * 网表结论。
- * 不传计划基线时保持 v1 行为（有差异即「不通过」，说明列写清“无法判断是否符合计划”）；
+ * 不传基线时，有差异判「未验证（无计划基线）」——无法判断是否符合计划，既不能说
+ * 「通过」也不能说「不通过」；无差异仍判「通过」。
  * 传了基线才区分「未改动」/「已比对（符合计划）」/「不通过（偏离计划）」。
  */
 function netlistStatus(netlist, expected) {
@@ -126,7 +127,7 @@ function netlistStatus(netlist, expected) {
   const counts = netlistCounts(netlist);
   const total = counts.added + counts.removed + counts.changed;
   const plan = normalizeExpectedNetChanges(expected);
-  if (!plan) return total > 0 ? '不通过' : '通过';
+  if (!plan) return total > 0 ? '未验证（无计划基线）' : '通过';
   if (total === 0) return '未改动';
   return planDeviations(netlist, plan).deviations.length ? '不通过（偏离计划）' : '已比对（符合计划）';
 }
@@ -162,8 +163,12 @@ function geomStatus(geom) {
   return '未验证';
 }
 
-/** 未验证项清单：每一项都必须能追溯到具体原因。 */
-function collectUnverified(v) {
+/**
+ * 未验证项清单：每一项都必须能追溯到具体原因。
+ * 传入 `expected`（计划基线）是为了把握手缺口也列出来：网表有差异但没基线时，
+ * 结论是「未验证（无计划基线）」而不是「通过」——不能把假阴性换成假阳性。
+ */
+function collectUnverified(v, expected) {
   const items = [];
   const add = (label, reason) => items.push({ label, reason: text(reason, '原因未提供') });
 
@@ -177,6 +182,11 @@ function collectUnverified(v) {
   }
   if (!v.netlist || v.netlist.available !== true) {
     add('网表逐脚 diff', (v.netlist && v.netlist.reason) || '未执行');
+  } else if (!normalizeExpectedNetChanges(expected)) {
+    const counts = netlistCounts(v.netlist);
+    if (counts.added + counts.removed + counts.changed > 0) {
+      add('网表逐脚 diff', '未提供计划基线，无法判断网表变更是否符合计划');
+    }
   }
   if (!v.bom || v.bom.available !== true) {
     add('BOM 差分', (v.bom && v.bom.reason) || '未执行');
@@ -199,7 +209,7 @@ function overallStatus(v, expected) {
   // 「不通过」和「不通过（偏离计划）」都必须计入失败项。
   if (String(netlistStatus(v.netlist, expected)).startsWith('不通过')) failed.push('网表');
   if (failed.length) return { label: `不通过（${failed.join('、')}）`, kind: 'fail' };
-  if (collectUnverified(v).length) return { label: '未完整验证', kind: 'partial' };
+  if (collectUnverified(v, expected).length) return { label: '未完整验证', kind: 'partial' };
   return { label: '通过', kind: 'pass' };
 }
 
@@ -238,7 +248,8 @@ function netlistChangeLines(netlist) {
  * 对字段缺失/不可用一律降级为「未验证」，不会把没测的写成通过。
  * @param {object} v verify() 的返回值（也接受手工构造的部分字段）
  * @param {object} [opts] `{expectedNetChanges}`：计划基线，见 normalizeExpectedNetChanges。
- *   不传时网表结论退回 v1 行为（有差异即「不通过」，说明列写明“未提供计划基线，无法判断是否符合计划”）。
+ *   不传时网表结论为「未验证（无计划基线）」（有差异时）：无法判断是否符合计划，
+ *   说明列写明“未提供计划基线，无法判断是否符合计划”。
  * @returns {string}
  */
 function renderEcoReport(v, opts = {}) {
@@ -253,7 +264,7 @@ function renderEcoReport(v, opts = {}) {
   const netlist = result.netlist || {};
   const bom = result.bom || {};
   const geom = result.geom || {};
-  const unverified = collectUnverified(result);
+  const unverified = collectUnverified(result, expectedNetChanges);
   const overall = overallStatus(result, expectedNetChanges);
   const counts = erc.counts || {};
 

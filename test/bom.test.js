@@ -250,13 +250,14 @@ function renamedNetlist(overrides = {}) {
   });
 }
 
-test('网表：不传计划基线时保持旧行为（有差异即不通过），但说明列写清“无法判断是否符合计划”', () => {
+test('网表：不传计划基线时判「未验证（无计划基线）」而非「不通过」，总体为「未完整验证」', () => {
   const md = renderEcoReport(renamedNetlist());
   const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
   assert.ok(row, '报告必须有网表总览行');
-  assert.match(row, /不通过/);
+  assert.match(row, /未验证（无计划基线）/);
+  assert.doesNotMatch(row, /不通过/);
   assert.match(row, /未提供计划基线，无法判断是否符合计划/);
-  assert.match(md, /总体判定：\*\*不通过（网表）\*\*/);
+  assert.match(md, /总体判定：\*\*未完整验证\*\*/);
 });
 
 test('网表：差异 ⊆ 计划基线时判「已比对（符合计划）」，总体不再因网表失败', () => {
@@ -302,7 +303,8 @@ test('网表：计划基线传非法值（字符串 / null）时退回“未提�
   for (const bad of ['NET_A->NET_B', null, 42]) {
     const md = renderEcoReport(renamedNetlist(), { expectedNetChanges: bad });
     const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
-    assert.match(row, /不通过/, `基线=${JSON.stringify(bad)} 时不得判通过`);
+    assert.match(row, /未验证（无计划基线）/, `基线=${JSON.stringify(bad)} 时不得判通过`);
+    assert.doesNotMatch(row, /不通过/, `基线=${JSON.stringify(bad)} 时也不得判不通过`);
     assert.match(row, /未提供计划基线/);
   }
 });
