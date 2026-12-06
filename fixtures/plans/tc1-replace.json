@@ -1,0 +1,17 @@
+{
+  "intent": "TC1：把 U1 换型为 MCU8B_SO8（录制回放的固定计划，不调用任何模型）",
+  "target": {
+    "designator": "U1",
+    "to": {
+      "libraryUuid": "project",
+      "name": "MCU8B_SO8"
+    }
+  },
+  "remap": [],
+  "expectations": {
+    "preserveDesignator": true,
+    "preservePrimitiveId": true,
+    "preserveCoords": true,
+    "allowNetChanges": true
+  }
+}
