@@ -29,6 +29,18 @@ const {
 } = require('../src/model/project');
 const { detectCli, openProject, closeSession } = require('../src/client/cli');
 
+// 真会话门控：与 test/execute.test.js 同一写法，必须先于任何 detectCli / openProject / 等待。
+// 默认 npm test 不打开任何客户端；需要读 fixture 时设 ECO_REAL_SESSION=1。
+const REAL_SESSION_ENABLED = process.env.ECO_REAL_SESSION === '1';
+
+function skipRealSession(t) {
+  if (REAL_SESSION_ENABLED) return false;
+  t.skip(
+    '真会话用例默认 skip：共享客户端可能被用户可见窗口或并行用例占用；设置 ECO_REAL_SESSION=1 启用（见 task-8-report.md）',
+  );
+  return true;
+}
+
 const FIXTURE_DIR = path.join(__dirname, '..', 'fixtures', 'board');
 
 // 复审修复 2：fixtures/board 是**提交进仓库**的基线工程，后面的端到端用例还要拿它当基准。
@@ -304,6 +316,7 @@ test('buildTracks：坐标有 NaN 时抛出并点名字段，不静默产出坏�
 // ---------------------------------------------------------------------------
 
 test('读出三个器件且位号正确', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -312,6 +325,7 @@ test('读出三个器件且位号正确', async (t) => {
 });
 
 test('U1 有 8 个引脚，U3 有 16 个', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -321,6 +335,7 @@ test('U1 有 8 个引脚，U3 有 16 个', async (t) => {
 });
 
 test('读出 uniqueId 且形如 gge<N>', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -328,6 +343,7 @@ test('读出 uniqueId 且形如 gge<N>', async (t) => {
 });
 
 test('重建后的 fixture 前提成立：U1=MCU8_SO8，U2=MCU8B_SO8，U3=MCU16_SO16', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -343,6 +359,7 @@ test('重建后的 fixture 前提成立：U1=MCU8_SO8，U2=MCU8B_SO8，U3=MCU16_
 });
 
 test('器件坐标与引脚几何都是有限数，且引脚带 side/length', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -363,6 +380,7 @@ test('器件坐标与引脚几何都是有限数，且引脚带 side/length', as
 });
 
 test('readBoard 读出板框（4000x3000mil，含 10mil 线宽外扩）且走线/过孔为空数组', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -377,6 +395,7 @@ test('readBoard 读出板框（4000x3000mil，含 10mil 线宽外扩）且走线
 });
 
 test('readProject 的 identity 指向 R1Spike 的 S1/P1', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
   const m = await model();
@@ -387,6 +406,7 @@ test('readProject 的 identity 指向 R1Spike 的 S1/P1', async (t) => {
 });
 
 test('单器件入口：readIdentity / readComponent / readPinGeometry 与批量结果一致', async (t) => {
+  if (skipRealSession(t)) return;
   const env = await clientEnv();
   if (!env.ok) return t.skip('未检测到嘉立创EDA客户端');
 
@@ -428,9 +448,14 @@ test('单器件入口：readIdentity / readComponent / readPinGeometry 与批量
 // ---------------------------------------------------------------------------
 
 test('闭环：读完 fixture 后仓库里的 fixtures/board 未被客户端回写', async (t) => {
-  const env = await clientEnv();
-  // 客户端可用时，先确保真实读取确实发生过（读取发生在临时拷贝上）。
-  if (env.ok) await model();
+  // 默认（未开门控）不探测客户端、不开会话：本用例只校验摘要基线自洽，不 spawn 任何进程。
+  if (!REAL_SESSION_ENABLED) {
+    t.diagnostic('未开 ECO_REAL_SESSION 门控：不探测客户端，仅校验 fixtures 摘要基线自洽');
+  } else {
+    const env = await clientEnv();
+    // 客户端可用时，先确保真实读取确实发生过（读取发生在临时拷贝上）。
+    if (env.ok) await model();
+  }
 
   const after = fixturesDigest();
   // 把两个摘要打进报告：相等才是"仓库 fixture 没被回写"的直接证据。

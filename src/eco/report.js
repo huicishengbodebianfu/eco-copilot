@@ -8,9 +8,11 @@
 // 残留飞线数是实测值（来自 PCB_Document.getRatlines 分页计数），未测到时写「未验证」，
 // 不会省略、也不会填 0。
 //
-// 状态词只有五种：通过 / 不通过 / 未验证 / 已比对 / 需确认。
+// 状态词：通过 / 不通过 / 未验证 / 已比对 / 需确认 / 未改动。
 //  - 「已比对」用于 BOM：差分本身是 ECO 的预期结果，不代表“无改动”。
 //  - 「需确认」用于几何哈希变化：哈希变了不是失败断言，但必须人工确认改动范围。
+//  - 「未改动」/「已比对（符合计划）」/「不通过（偏离计划）」是网表在有计划基线时的
+//    三种结论（见 renderEcoReport 的 opts.expectedNetChanges）。
 // ---------------------------------------------------------------------------
 
 const DASH = '—';
@@ -53,11 +55,98 @@ function ratlineStatus(ratlines) {
   return (ratlines.count || 0) > 0 ? '不通过' : '通过';
 }
 
-function netlistStatus(netlist) {
+function netlistCounts(netlist) {
+  return {
+    added: (netlist.added || []).length,
+    removed: (netlist.removed || []).length,
+    changed: (netlist.changed || []).length,
+  };
+}
+
+/**
+ * 计划基线：`expectedNetChanges` 是**期望的网络改名集合**，形如
+ *   `[{ from: 'NET_A', to: 'NET_B' }, …]`
+ * 语义是集合（同一对声明一次即可覆盖该改名影响的所有引脚）。v1 的改版计划只改网络
+ * 归属，所以基线不表达新增 / 消失的引脚连接：基线存在时任何 added / removed 都算偏离
+ * 计划。传非法值（非数组）时视为“未提供基线”，绝不因此把偏离判成通过。
+ * @returns {Array<{from: string, to: string}>|null}
+ */
+function normalizeExpectedNetChanges(expected) {
+  if (!Array.isArray(expected)) return null;
+  const pairs = [];
+  const seen = new Set();
+  for (const item of expected) {
+    if (!item || typeof item !== 'object') continue;
+    const from = typeof item.from === 'string' ? item.from : '';
+    const to = typeof item.to === 'string' ? item.to : '';
+    if (!from && !to) continue;
+    const key = `${from}\u0000${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ from, to });
+  }
+  return pairs;
+}
+
+/**
+ * 逐脚 diff 与计划基线的比对：
+ *  - changed 里 (before, after) 落在计划集合 → 符合计划（同一对可覆盖多个引脚）；
+ *  - 未命中的 changed、以及任何 added / removed → 偏离项（逐条给出人读文案）。
+ */
+function planDeviations(netlist, plan) {
+  const allowed = new Set(plan.map((pair) => `${pair.from}\u0000${pair.to}`));
+  const deviations = [];
+  let matchedPins = 0;
+  for (const pin of netlist.changed || []) {
+    const before = pin.before == null ? '' : String(pin.before);
+    const after = pin.after == null ? '' : String(pin.after);
+    if (allowed.has(`${before}\u0000${after}`)) matchedPins += 1;
+    else {
+      deviations.push(
+        `网络变化 ${pin.designator}.${pin.pinNumber} ${text(before, '（空）')} → ${text(after, '（空）')}（不在计划内）`,
+      );
+    }
+  }
+  for (const pin of netlist.added || []) {
+    deviations.push(`新增引脚连接 ${pin.designator}.${pin.pinNumber} → ${text(pin.net, '（空网络）')}（不在计划内）`);
+  }
+  for (const pin of netlist.removed || []) {
+    deviations.push(`消失的引脚连接 ${pin.designator}.${pin.pinNumber}（原 ${text(pin.net, '（空网络）')}）（不在计划内）`);
+  }
+  return { deviations, matchedPins };
+}
+
+/**
+ * 网表结论。
+ * 不传计划基线时保持 v1 行为（有差异即「不通过」，说明列写清“无法判断是否符合计划”）；
+ * 传了基线才区分「未改动」/「已比对（符合计划）」/「不通过（偏离计划）」。
+ */
+function netlistStatus(netlist, expected) {
   if (!netlist || netlist.available !== true) return '未验证';
-  const changed =
-    (netlist.added || []).length + (netlist.removed || []).length + (netlist.changed || []).length;
-  return changed > 0 ? '不通过' : '通过';
+  const counts = netlistCounts(netlist);
+  const total = counts.added + counts.removed + counts.changed;
+  const plan = normalizeExpectedNetChanges(expected);
+  if (!plan) return total > 0 ? '不通过' : '通过';
+  if (total === 0) return '未改动';
+  return planDeviations(netlist, plan).deviations.length ? '不通过（偏离计划）' : '已比对（符合计划）';
+}
+
+/** 网表总览行的说明列：有基线时写清符合 / 偏离了什么，没基线时写清判断不了。 */
+function netlistNote(netlist, expected) {
+  if (!netlist || netlist.available !== true) return text(netlist && netlist.reason, '未执行');
+  const counts = netlistCounts(netlist);
+  const summary = `新增 ${num(counts.added)} / 消失 ${num(counts.removed)} / 变化 ${num(counts.changed)}`;
+  const plan = normalizeExpectedNetChanges(expected);
+  if (!plan) {
+    if (counts.added + counts.removed + counts.changed === 0) return summary;
+    return `${summary}；未提供计划基线，无法判断是否符合计划`;
+  }
+  if (counts.added + counts.removed + counts.changed === 0) return `${summary}；与计划基线一致（无差异）`;
+  const { deviations, matchedPins } = planDeviations(netlist, plan);
+  if (!deviations.length) {
+    return `${summary}；符合计划基线（命中 ${num(matchedPins)} 个引脚变化 / 计划 ${num(plan.length)} 项网络改名）`;
+  }
+  return `${summary}；偏离计划 ${num(deviations.length)} 项`;
 }
 
 function bomStatus(bom) {
@@ -102,12 +191,13 @@ function collectUnverified(v) {
   return items;
 }
 
-function overallStatus(v) {
+function overallStatus(v, expected) {
   const failed = [];
   if (ercStatus(v.erc) === '不通过') failed.push('原理图 ERC');
   if (drcStatus(v.drc) === '不通过') failed.push('PCB DRC');
   if (ratlineStatus(v.drc && v.drc.ratlines) === '不通过') failed.push('残留飞线');
-  if (netlistStatus(v.netlist) === '不通过') failed.push('网表');
+  // 「不通过」和「不通过（偏离计划）」都必须计入失败项。
+  if (String(netlistStatus(v.netlist, expected)).startsWith('不通过')) failed.push('网表');
   if (failed.length) return { label: `不通过（${failed.join('、')}）`, kind: 'fail' };
   if (collectUnverified(v).length) return { label: '未完整验证', kind: 'partial' };
   return { label: '通过', kind: 'pass' };
@@ -147,10 +237,15 @@ function netlistChangeLines(netlist) {
  * 复验结果 → Markdown 报告。
  * 对字段缺失/不可用一律降级为「未验证」，不会把没测的写成通过。
  * @param {object} v verify() 的返回值（也接受手工构造的部分字段）
+ * @param {object} [opts] `{expectedNetChanges}`：计划基线，见 normalizeExpectedNetChanges。
+ *   不传时网表结论退回 v1 行为（有差异即「不通过」，说明列写明“未提供计划基线，无法判断是否符合计划”）。
  * @returns {string}
  */
-function renderEcoReport(v) {
+function renderEcoReport(v, opts = {}) {
   const result = v && typeof v === 'object' ? v : {};
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const expectedNetChanges = options.expectedNetChanges;
+  const plan = normalizeExpectedNetChanges(expectedNetChanges);
   const meta = result.meta && typeof result.meta === 'object' ? result.meta : {};
   const erc = result.erc || {};
   const drc = result.drc || {};
@@ -159,7 +254,7 @@ function renderEcoReport(v) {
   const bom = result.bom || {};
   const geom = result.geom || {};
   const unverified = collectUnverified(result);
-  const overall = overallStatus(result);
+  const overall = overallStatus(result, expectedNetChanges);
   const counts = erc.counts || {};
 
   const lines = [];
@@ -205,11 +300,7 @@ function renderEcoReport(v) {
     } |`,
   );
   lines.push(
-    `| 网表逐脚 diff | ${netlistStatus(netlist)} | ${
-      netlist.available === true
-        ? `新增 ${num((netlist.added || []).length)} / 消失 ${num((netlist.removed || []).length)} / 变化 ${num((netlist.changed || []).length)}`
-        : text(netlist.reason, '未执行')
-    } |`,
+    `| 网表逐脚 diff | ${netlistStatus(netlist, expectedNetChanges)} | ${netlistNote(netlist, expectedNetChanges)} |`,
   );
   lines.push(
     `| BOM 差分 | ${bomStatus(bom)} | ${
@@ -298,6 +389,21 @@ function renderEcoReport(v) {
   if (netlist.available === true) {
     lines.push(`- 引脚总数：改前 ${num(netlist.beforePins)} / 改后 ${num(netlist.afterPins)}`);
     for (const line of netlistChangeLines(netlist)) lines.push(line);
+    if (plan) {
+      const { deviations, matchedPins } = planDeviations(netlist, plan);
+      if (deviations.length) {
+        lines.push(
+          `- 偏离计划 ${num(deviations.length)} 项（计划基线 ${num(plan.length)} 项网络改名，命中 ${num(matchedPins)} 个引脚变化）：`,
+        );
+        for (const item of deviations) lines.push(`  - ${item}`);
+      } else {
+        lines.push(
+          `- 与计划基线一致（计划 ${num(plan.length)} 项网络改名，命中 ${num(matchedPins)} 个引脚变化，无超预期差异）`,
+        );
+      }
+    } else {
+      lines.push('- 未提供计划基线（`expectedNetChanges`），无法判断是否符合计划');
+    }
   } else {
     lines.push(`- 未验证：${text(netlist.reason, '未执行')}`);
   }

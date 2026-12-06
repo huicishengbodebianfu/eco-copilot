@@ -7,7 +7,8 @@
     "node": ">=21.0.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "test:real": "node --test --test-concurrency=1 test/*.test.js",
     "e2e": "node --test --test-concurrency=1 test/e2e/*.test.js",
     "snapshot": "node scripts/snapshot-cli.js"
   },

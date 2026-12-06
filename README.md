@@ -24,7 +24,7 @@ EasyEDA Pro 4.1.126 已内置 rip-up & reroute、`RoutingNets`、`keepExisting` 
 1. **动工前的布通性预判**——只算不写。用栅格 + 障碍集判定"这组网络在当前几何下还布得通吗"。设计上判不可行就不动铜；但 v1 **没有**把预判接入执行链（`src/execute/**` 不依赖 `src/feasibility/**`，`predictNets` 目前只被测试调用），TC3 证明的是"该次运行零写调用、语义哈希不变"，不是"系统在写入前自动拦截"。
 2. **最小扰动的改版执行**——换型、网络改接，做完逐字段核对身份、语义哈希与网表差分，并如实报告复验局限。
 
-一句话边界：它回答"该不该动、动了会怎样"，布线本身交给客户端内置引擎。
+一句话边界：它回答"该不该动、动了会怎样"；**布线由客户端/用户完成**——v1 不调用任何布线引擎（`src/` 里没有 `autoRouting` / `RoutingNets` / `keepExisting` / `engineConfig` 调用），改版后的铜线增补需要用户在客户端里做（见限制 12）。
 
 ## 3. 明确不做（非目标）
 
@@ -37,15 +37,23 @@ EasyEDA Pro 4.1.126 已内置 rip-up & reroute、`RoutingNets`、`keepExisting` 
 - **v1 不含"引脚号集合不同"的换型。** `replace` 的容差判据是引脚号集合完全相等，脚数不同会 `REPLACE_REJECTED`；此时只能走"删了重建"，而重建会重排 `Unique ID`、切断与 PCB 的器件关联。这是产品边界，不是缺陷。
 - **不承诺 SPICE 仿真**（v1 范围外；设计文档 §2.2 已列为非目标）。
 - **不支持 Altium 工程导入**（客户端导入支持 KiCad/EAGLE/OrCAD/Allegro/PADS/Ltspice，不含 Altium）。
+- **v1 不接入大模型、不含交互模式。** 变更计划由人工编写或录制后加载（`src/plan/planner.js` 只做加载与校验）；"接入模型并可用"未达成，见限制 11 与 A13。
 
 ## 4. 环境要求
 
 | 项 | 要求 | 本机实测 |
 | --- | --- | --- |
 | 客户端 | 嘉立创EDA专业版，**4.1.126** | `F:/Program Files/lceda-pro/lceda-pro.exe`，4.1.126 |
-| 运行模式 | **HALF_OFFLINE**（半离线） | HALF_OFFLINE |
+| 客户端路径 | 默认按「`LCEDA_PRO_CLI` 环境变量 → 两个标准安装路径 → `PATH`」顺序探测 | 本机命中标准路径，未设该变量 |
+| 运行模式 | **HALF_OFFLINE**（半离线）或 **OFFLINE**（全离线）；`ONLINE` 会被 `openProject` 直接拒绝（`UNSUPPORTED_MODE`） | HALF_OFFLINE |
 | Node.js | `>=21.0.0`（`package.json` 的 `engines`） | v24.14.0 |
 | 外部依赖 | 无。`dependencies: {}`，不需要 `npm install` | 已核实 |
+
+**客户端不在默认路径时**（例如装在 `D:` 盘）：用环境变量指定，这是唯一的逃生口；否则程序只会报"未找到 lceda-pro"，看起来像没装。
+
+```powershell
+$env:LCEDA_PRO_CLI = "D:/Program Files/lceda-pro/lceda-pro.exe"
+```
 
 **为什么锁死 4.1.126**：本文依赖的 beta 接口在 4.1.79 / 93 / 103 上连续变更过。已实测的下限是：Source API 需 4.1.83+、落盘等待需 4.1.106+、画布一致性等待需 4.1.118+，而官方 `easyeda-eprj3-skill` 要求 4.1.94+。版本判定是**三段**：低于 4.1.94 直接拒绝执行，4.1.94–4.1.125 打印警告后继续，≥ 4.1.126 静默通过（见 A11）。
 
@@ -57,31 +65,35 @@ EasyEDA Pro 4.1.126 已内置 rip-up & reroute、`RoutingNets`、`keepExisting` 
 
 ```bash
 node --version     # 需要 >= 21
-npm test           # 单元/集成测试；execute / bom 的真会话用例默认跳过（见下）
+npm test           # 单元/集成测试；真会话用例（client / model / execute / bom）默认跳过（见下）
+npm run test:real  # 等价命令；门控变量由你自己在 shell 里设（零依赖，不用 cross-env）
 npm run e2e        # 端到端：默认只有不碰客户端的正控会跑
 ```
 
 | script | 实际命令 | 作用 |
 | --- | --- | --- |
-| `npm test` | `node --test test/*.test.js` | 单元与集成测试 |
+| `npm test` | `node --test --test-concurrency=1 test/*.test.js` | 单元与集成测试；默认零客户端进程 |
+| `npm run test:real` | `node --test --test-concurrency=1 test/*.test.js` | 真会话等价入口；**靠环境变量控制**，脚本里不写死 |
 | `npm run e2e` | `node --test --test-concurrency=1 test/e2e/*.test.js` | 三个测试案例 |
 | `npm run snapshot` | `node scripts/snapshot-cli.js` | 快照 / 语义哈希 CLI |
 
-**默认跑的真实结果**（本机实测）：
+**默认跑的真实结果**（本机实测，2026-12-06）：
 
-- `npm test` → **116 tests / 108 pass / 0 fail / 8 skipped**。8 条 skip 中 7 条来自 `test/execute.test.js` 的真会话用例、1 条来自 `test/bom.test.js` 的真会话用例。
+- `npm test` → **125 tests / 102 pass / 0 fail / 23 skipped，exit 0，本机 1.5–6.7s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。
 - `npm run e2e` → **5 tests / 2 pass / 0 fail / 3 skipped，exit 0**。2 条 pass 是 TC3 的两条不碰客户端的契约正控；3 条 skip 是三个真会话案例。
 
 ### 真会话门控（两套变量，互不替代）
 
 ```powershell
-$env:ECO_REAL_SESSION = "1"   # 启用 test/e2e/*.test.js 与 test/execute.test.js 的真会话用例
+$env:ECO_REAL_SESSION = "1"   # 启用 e2e 与 test/client、test/model、test/execute 的真会话用例
 $env:ECO_VERIFY_REAL  = "1"   # 启用 test/bom.test.js 的真会话用例
+npm run test:real             # 两个变量都置 1 后再跑这个入口
 ```
 
-- `ECO_REAL_SESSION` 管 e2e 与 `test/execute.test.js`；`ECO_VERIFY_REAL` 只管 `test/bom.test.js`。只设一个，另一个文件的用例仍会 skip。
-- 真会话用例会占用本机唯一一个 EDA 客户端，**建议一次只跑一个文件**（例如 `$env:ECO_REAL_SESSION="1"; node --test test/e2e/tc1.test.js`）。整包并行会撞共享客户端争用，报 `readIdentity REQUEST_TIMEOUT`。
-- **"默认 `npm test` 零 spawn" 不成立**：`test/client.test.js` 的 6 条与 `test/model.test.js` 的 8 条真会话开关是 `detectCli()` 的探测结果而不是环境变量，而 `detectCli()` 本身会 spawn `lceda-pro --help`。因此默认跑 `npm test` 也会拉起短命的客户端进程。
+- `ECO_REAL_SESSION` 管 e2e 与 `client` / `model` / `execute` 三个集成文件；`ECO_VERIFY_REAL` 只管 `test/bom.test.js`。只设一个，另一个文件的用例仍会 skip。
+- `npm run test:real` 不替你在脚本里设变量：`package.json` 零依赖，Windows 下没有 `cross-env`，只能先 `$env:` 再运行；该脚本与 `npm test` 的命令等价。
+- 真会话用例会占用本机唯一一个 EDA 客户端。`npm test` / `npm run test:real` 都已带 `--test-concurrency=1`（测试文件串行），但建议仍然一次只跑一个真会话文件（例如 `$env:ECO_REAL_SESSION="1"; node --test test/e2e/tc1.test.js`），否则易撞共享客户端争用，报 `readIdentity REQUEST_TIMEOUT`。
+- **默认 `npm test` 零 spawn 是有条件的**：只在不设门控变量时成立（门控先于任何 `detectCli()` 调用）。设了 `ECO_REAL_SESSION=1`，`detectCli()` 的 `--help` 探测与真会话都会按需拉起客户端。
 
 ## 6. 三个测试案例
 
@@ -116,13 +128,13 @@ $env:ECO_VERIFY_REAL  = "1"   # 启用 test/bom.test.js 的真会话用例
 
 三个真会话案例（TC1 / TC2 / TC3）在开门控后**单文件串行逐条跑通**；整包并行跑会撞共享客户端争用（`readIdentity REQUEST_TIMEOUT`）。这是环境限制，不是用例逻辑问题，但会直接影响复跑体验。
 
-## 7. 目标验收表（A1–A12）
+## 7. 目标验收表（A1–A13）
 
 "实际状态"列是对照仓库现状的判定，`部分达成` / `未达成` 不会被写成 `已达成`。
 
 | 编号 | 验收项 | 通过判据 | 验证方式 | 实际状态 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| A1 | 工程可读 | 输出工程模型中器件数、网络数与客户端 BOM/网表一致 | 与 `getBomFile` 结果逐项比对 | **已达成** | `test/model.test.js` 在 `fixtures/board` 上读到 3 器件 / 32 引脚 / 板框（约 4010 × 3010 mil，含 10mil 板框线宽外扩） |
+| A1 | 工程可读 | 输出工程模型中器件数、网络数与客户端 BOM/网表一致 | 与 `getBomFile` 结果逐项比对 | **部分达成** | 模型只含 `components/tracks/vias/boardOutline/identity`；**不含网络表、网络类与受保护约束**（`readProject` 不返回 `nets`，也不读 `getAllNetClasses` / `getNetRules`），判据里的"网络数"无法比对。已实测：`fixtures/board` 上 3 器件 / 32 引脚 / 板框约 4010 × 3010 mil（含 10mil 板框线宽外扩） |
 | A2 | 身份保持 | 换件后 primitiveId、位号、PCB 器件关联均不变 | 换件前后 `get()` 对比 | **已达成** | TC1 逐字段断言；但夹具 PCB 里 `COMPONENT` = 0，没有"PCB 器件关联"可验，实际断言的是 primitiveId / 位号 / uniqueId / 坐标 + PCB 字节不变 |
 | A3 | 零误伤 | 未受影响图元集合**语义哈希**换件前后一致 | 语义哈希比对 | **部分达成** | 机制成立；但几何哈希在夹具上只覆盖原理图 4 条 `COMPONENT` 记录，PCB 侧贡献 0 条，对 PCB 几何没有区分力 |
 | A4 | 网络改接正确 | 目标网络归属与计划完全一致，无多余网络变动 | 网表逐脚 diff | **已达成** | TC2 的网表 `changed` 与用例声明的改名集合精确相等 |
@@ -131,15 +143,16 @@ $env:ECO_VERIFY_REAL  = "1"   # 启用 test/bom.test.js 的真会话用例
 | A7 | 事务可回退 | 注入故障后，按"关闭会话→从快照还原→重开"流程恢复，工程**语义哈希**回到改前 | 故障注入用例（补偿式回退，非命令组） | **未达成** | 原理图文档无命令组 API；执行层失败时只返回 before/after 语义哈希与 `rollbackRequired` / `rollbackHint`，实际还原需调用方用改前快照完成（v1 无内置还原）；仓库内也没有端到端故障注入用例 |
 | A8 | ERC 通过 | 变更后 ERC 无 error（warning 需逐条说明） | `SCH_Drc.check` | **部分达成** | 能取到结构化 ERC 结果，但无改前基线，无法区分本次新增与改前既有 |
 | A9 | DRC 通过 | 变更后客户端 DRC 无 error；残余飞线数如实报告 | 客户端 DRC | **部分达成** | 同上，无改前基线；残留飞线为实测值并带完整性守卫 |
-| A10 | 报告可审计 | ECO 报告含改前/改后对照、每步 API 原始信封、四项验证结论 | 人工阅读 + 日志核对 | **已达成** | 报告渲染改前/改后、未验证项、复验局限，但"每步 API 原始信封"**没有交付物**：记录器只在测试侧（`test/e2e/_helpers.js`），全仓无 `run-log.jsonl` |
-| A11 | 版本锁定 | 三段分级：`<4.1.94` **拒绝执行并提示**；`4.1.94 ≤ v < 4.1.126` **警告后继续**（该区间官方 eprj3 skill 已支持，但本项目未验证）；`≥4.1.126` 静默通过 | 版本探测用例（三档各有断言） | **已达成** | 实测：4.1.125 只 warn（`test/client.test.js` 用例断言）；< 4.1.94 抛错拒绝；≥ 4.1.126 静默通过 |
-| A12 | 可复现 | 3 个测试案例在干净环境按 README 一键跑通 | 从零复跑 | **部分达成** | 默认 `npm test` 全绿；真会话 e2e 需门控变量手动跑；整包并行会撞客户端争用，单文件稳定 |
+| A10 | 报告可审计 | ECO 报告含改前/改后对照、每步 API 原始信封、四项验证结论 | 人工阅读 + 日志核对 | **部分达成** | 报告渲染改前/改后、未验证项、复验局限，但"每步 API 原始信封"**没有交付物**：记录器只在测试侧（`test/e2e/_helpers.js`），全仓无 `run-log.jsonl` |
+| A11 | 版本锁定 | 三段分级：`<4.1.94` **拒绝执行并提示**；`4.1.94 ≤ v < 4.1.126` **警告后继续**（该区间官方 eprj3 skill 已支持，但本项目未验证）；`≥4.1.126` 静默通过 | 版本探测用例（三档各有断言） | **已达成** | 实测：4.1.125 只 warn（`test/client.test.js` 用例断言）；< 4.1.94 抛错拒绝；≥ 4.1.126 静默通过。版本门已接进 `resolveExecutable`（每次真实调用前校验），不再只是"测试里调用" |
+| A12 | 可复现 | 3 个测试案例在干净环境按 README 一键跑通 | 从零复跑 | **部分达成** | 默认 `npm test` 全绿且零客户端进程；真会话 e2e 需门控变量手动跑；测试文件已串行（`--test-concurrency=1`） |
+| A13 | 模型接入（AI Agent 赛道） | 至少接入 1 家模型，可交互生成变更计划 | 仓库内检索模型调用 + 试跑交互模式 | **未达成** | 分支内无任何模型调用；`src/plan/planner.js` 仅加载/校验冻结计划，"交互生成计划"不存在（v1 不实现，见限制 11） |
 
-统计：**已达成 6 条（A1/A2/A4/A5/A10/A11），部分达成 5 条（A3/A6/A8/A9/A12），未达成 1 条（A7）**。
+统计：**已达成 4 条（A2/A4/A5/A11），部分达成 7 条（A1/A3/A6/A8/A9/A10/A12），未达成 2 条（A7/A13）**。
 
 ## 8. 已知限制
 
-以下 10 条每条都是实测结论或明确缺口，按复现时会踩到的顺序排列。
+以下 13 条每条都是实测结论或明确缺口，按复现时会踩到的顺序排列。
 
 1. **换型只接受引脚号集合完全相同的器件。** 实测 `replace` 的容差判据就是引脚号集合相等，脚数不同会 `REPLACE_REJECTED`。脚数不同的换型需走"删了重建"，而重建会重排 `Unique ID` 并切断与 PCB 的器件关联，v1 不做。
 2. **v1 不支持新增器件 / 加接口。** 放置器件、绑定封装、BOM 增项会撞上"不做自动布局"，留待 v2。
@@ -150,7 +163,10 @@ $env:ECO_VERIFY_REAL  = "1"   # 启用 test/bom.test.js 的真会话用例
 7. **ERC / DRC / 几何无改前基线。** 只能证明改后状态，不能区分"本次新增"与"改前既有"违规。
 8. **原理图文档无命令组 API**（4.1.126 实测）。失败回退只能是补偿式的（关闭会话 → 用改前快照还原 → 重开），不是数据库式事务；v1 的执行层只返回 before/after 语义哈希与回滚提示，"从快照还原"这一步要调用方自己做，且必须保证关闭会话成功。
 9. **画布一致性屏障只有代码与文档依据。** 删掉它测试仍然通过（写后引脚读的是源数据层，本环境不会 stale）。
-10. **真会话测试的不稳定性与门控。** 默认不跑，需要 `ECO_REAL_SESSION` / `ECO_VERIFY_REAL` 两套变量；整包并行会撞共享客户端争用；还有三处真会话用例未门控（`test/client.test.js` 6 条、`test/model.test.js` 8 条，以及 `detectCli()` 自身会 spawn `--help`），所以"默认 `npm test` 零 spawn"不成立。
+10. **真会话测试的不稳定性与门控。** 默认全部 skip，需要 `ECO_REAL_SESSION` / `ECO_VERIFY_REAL` 两套变量；`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条都已在其开头门控（skip 先于任何 `detectCli()` / `openProject` / 等待），所以默认 `npm test` **零 spawn**。开门控后即使用 `--test-concurrency=1` 让测试文件串行，仍会撞共享客户端争用，建议一次只跑一个真会话文件。
+11. **v1 未接入任何大模型，也没有交互模式。** AI Agent 赛道要求的"接入模型并可用"**尚未满足**。当前的变更计划由人工编写或录制后加载（`src/plan/planner.js` 只负责加载与校验）。不要读成"已接入"：`src/` 里没有任何模型 provider / SDK / HTTP 调用。
+12. **v1 不调用布线引擎。** `src/` 里没有 `autoRouting` / `RoutingNets` / `keepExisting` / `engineConfig` 调用；改版后的铜线增补（含残线清理）由用户在客户端完成，预测器只回答"布不布得通"，不改铜。
+13. **多原理图 / 多图页工程会被拒绝读取。** `readProject` 只支持单原理图单图页；此前只取 `schematics[0].page[0]` 会静默读一半工程。v1 改为快速失败 `MODEL_UNSUPPORTED_MULTI_PAGE`，消息里列出发现的原理图名与图页名。
 
 ## 9. 已知风险清单（设计文档 §7，R1–R13）
 
@@ -170,7 +186,7 @@ $env:ECO_VERIFY_REAL  = "1"   # 启用 test/bom.test.js 的真会话用例
 | R10 | 常规引擎 900s 硬上限，超时丢弃全部几何 | 中 | 受影响网络数设上限（v1 取 12），超时按失败处理并回滚 |
 | R11 | 若 `replace` 被拒，降级为"删了重建"会切断与 PCB 的器件关联 | 高 | 降级路径必须由用户二次确认，且强制走全量网表 + PCB 关联重建 + 复验，不得默认启用 |
 | R12 | 原理图文档无命令组 API（4.1.126 实测），原"事务化编辑"不可用 | 中 | 改为补偿式回退（快照 → 关会话 → 还原 → 重开）；代价是回退更慢，且必须保证关闭会话成功 |
-| R13 | `importChanges` 对不存在的 schematicUuid 也返回 `true`，无法用返回值校验归属 | 中 | 归属校验改用"同步后重读 PCB 焊盘网络是否等于预期"，不信返回值 |
+| R13 | `importChanges` 对不存在的 schematicUuid 也返回 `true`，无法用返回值校验归属 | 中 | **未缓解**：v1 无法读 PCB 焊盘，故无法复核；`importChanges` 返回 `true` 不代表同步生效。`syncPcb` 只声明"已请求同步（未验证）"，不声称"PCB 已同步" |
 
 ## 10. 复用声明
 
@@ -224,4 +240,4 @@ docs/superpowers/plans/  本次实施计划
 
 ## 12. 开发记录
 
-仓库从立项（2026-12-05）起连续提交，功能提交累计 **33 个**（HEAD `46047dc`），此后只有文档提交（README 重写 + 按复审意见的措辞修订）。提交跟着任务推进走：实现、补测试、按评审意见修正各自成提交，没有事后补写的历史。其中 `46047dc` 是一次结论收窄：TC3 的"不可行"成因从原先以为的"禁布区阻断"改为实测的"端点焊盘在板框外"，同时把该结论同步进用例说明。这类被推翻的判断没有从历史里抹掉，README 与各任务报告里都保留了修正前后的事实。
+仓库从立项（2026-12-05）起连续提交，功能提交累计 **30+ 个**；这里不写死精确数（每追加一次评审修复就会变），实时数字用 `git rev-list --count HEAD` 查。功能提交之后只有文档提交（README 重写 + 按复审意见的措辞修订）与评审修复提交。提交跟着任务推进走：实现、补测试、按评审意见修正各自成提交，没有事后补写的历史。其中 `46047dc` 是一次结论收窄：TC3 的"不可行"成因从原先以为的"禁布区阻断"改为实测的"端点焊盘在板框外"，同时把该结论同步进用例说明。这类被推翻的判断没有从历史里抹掉，README 与各任务报告里都保留了修正前后的事实。

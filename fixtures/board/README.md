@@ -1,6 +1,8 @@
 # fixtures/board —— R1Spike 干净工程（Task 4 的 L1 读取夹具）
 
 > **此工程含一处人为禁布区，供 TC3 使用。** 位置与复现命令见下文「人为禁布区」一节。
+>
+> **重建命令依赖官方 `easyeda-eprj3-skill`**（本仓库 `.gitignore` 排除 `_ref/`，需自备）。
 
 ## 这是什么
 

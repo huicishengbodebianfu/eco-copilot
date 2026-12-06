@@ -18,6 +18,8 @@
 //     任一不等返回 `needsRepair:true` + `movedPins`。只报告，不自动修线路。
 //  5. `syncPcb` 调 `pcb_Document.importChanges(schematicUuid, true)`：
 //     `replace` / `updateNetLabel` 只改原理图侧，不导 PCB 的话下游布线器无事可做。
+//     但 R13 已证该返回值不可信（对不存在的 schematicUuid 也返回 `true`），而 v1
+//     读不到 PCB 焊盘、无法复核 —— 故本步骤的结论只能是「已请求同步（未验证）」。
 //
 // 【事务能力（实测结论，别当 TODO 忽略）】
 //  `lceda-pro 4.1.126` 的 `sch_Document` **没有** `beginCommandGroup` /
@@ -367,6 +369,12 @@ return { ok: true, results: results, persist: persist };
 
 // ---------------------------------------------------------------------------
 // 会话内代码：PCB 同步（open PCB 文档 → importChanges）
+//
+// 诚实边界（R13）：`importChanges` 对不存在的 schematicUuid 也返回 `true`，
+// 返回 `true` **不代表同步生效**。v1 的 `readBoard` 不返回焊盘、夹具 PCB 也没有
+// 已放置封装，因此无法“同步后重读焊盘网络”来复核 —— 本步骤只能声明**已请求同步
+// （未验证）**，不得声称“PCB 已同步”。`imported !== true` 时仍然失败：值不可信是
+// 指 true 不可信，false 至少说明客户端没有报告成功。
 // ---------------------------------------------------------------------------
 
 const SYNC_PCB_CODE = `${PRELUDE}
@@ -397,6 +405,7 @@ while (Date.now() < until) {
 }
 if (!ready) return { ok: false, code: 'DOC_NOT_READY', message: 'PCB 文档 30s 内未就绪' };
 
+// 保留这次调用（R13 要求的“已请求同步”动作本身），但不把返回值当成同步生效的证据。
 let imported;
 try {
   imported = await eda.pcb_Document.importChanges(schematicUuid, true);
@@ -407,7 +416,15 @@ if (imported !== true) {
   return { ok: false, code: 'PCB_SYNC_FAILED', message: 'pcb_Document.importChanges 返回 ' + JSON.stringify(imported) };
 }
 const persist = await waitPersist(info.uuid);
-return { ok: true, pcbUuid: pcb.uuid, schematicUuid: schematicUuid, persist: persist };
+return {
+  ok: true,
+  syncRequested: true,
+  verified: false,
+  imported: imported,
+  pcbUuid: pcb.uuid,
+  schematicUuid: schematicUuid,
+  persist: persist,
+};
 `;
 
 // ---------------------------------------------------------------------------
@@ -789,9 +806,14 @@ async function remapNets(sessionId, identity, updates) {
 /**
  * PCB 同步：打开 PCB 文档后 `pcb_Document.importChanges(schematicUuid, true)`。
  * 不传 schematicUuid 时自动取工程内第一张原理图。
+ *
+ * **语义是“已请求同步（未验证）”，不是“PCB 已同步”。** R13：`importChanges` 对不存在的
+ * schematicUuid 也返回 `true`，返回值不能证明归属或生效；v1 的 `readBoard` 不返回焊盘、
+ * 夹具 PCB 也没有已放置封装，无法“同步后重读焊盘网络”复核。因此本函数只保证调用发出
+ * 并落盘，返回 `{syncRequested:true, verified:false}`；调用方不得据此声称 PCB 已同步。
  * @param {string} sessionId
  * @param {string} [schematicUuid]
- * @returns {Promise<void>}
+ * @returns {Promise<{syncRequested: true, verified: false, pcbUuid: string, schematicUuid: string, note: string}>}
  */
 async function syncPcb(sessionId, schematicUuid) {
   requireNonEmptyString(sessionId, 'sessionId', 'PCB_SYNC_FAILED');
@@ -803,7 +825,7 @@ async function syncPcb(sessionId, schematicUuid) {
   try {
     raw = await invokeCode(sessionId, SYNC_PCB_CODE, args, 'syncPcb');
   } catch (e) {
-    throw failure('PCB_SYNC_FAILED', `PCB 同步调用在会话内失败：${e.message}`, { cause: e });
+    throw failure('PCB_SYNC_FAILED', `PCB 同步请求在会话内失败（未验证是否已同步）：${e.message}`, { cause: e });
   }
   if (!raw || raw.ok !== true) {
     throw failure('PCB_SYNC_FAILED', `${(raw && raw.code) || 'PCB_SYNC_FAILED'} ${(raw && raw.message) || ''}`.trim(), {
@@ -811,11 +833,25 @@ async function syncPcb(sessionId, schematicUuid) {
     });
   }
   if (!raw.persist || raw.persist.ok !== true) {
-    throw failure('PCB_SYNC_FAILED', `importChanges 已执行但落盘未完成（${(raw.persist && raw.persist.code) || 'PERSIST_FAILED'}）`, {
-      imported: true,
-      pcbUuid: raw.pcbUuid,
-    });
+    throw failure(
+      'PCB_SYNC_FAILED',
+      `importChanges 已执行但落盘未完成（${(raw.persist && raw.persist.code) || 'PERSIST_FAILED'}）；同步是否生效未验证`,
+      {
+        imported: true,
+        syncRequested: true,
+        verified: false,
+        pcbUuid: raw.pcbUuid,
+      },
+    );
   }
+  // 只声明“请求已发出、未验证”：importChanges 返回 true 不能当作同步生效的证据。
+  return {
+    syncRequested: true,
+    verified: false,
+    pcbUuid: raw.pcbUuid,
+    schematicUuid: raw.schematicUuid,
+    note: '已请求同步（未验证）：importChanges 返回 true 不代表同步生效，v1 无法复核 PCB 焊盘',
+  };
 }
 
 module.exports = {

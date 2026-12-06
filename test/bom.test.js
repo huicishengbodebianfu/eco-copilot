@@ -226,6 +226,89 @@ test('renderEcoReport 汇总失败项、残留飞线实测值与 DRC 类别', ()
 
 
 // ---------------------------------------------------------------------------
+// 终审 I3：成功改名改版（TC2 那种“符合计划”的网表变动）不能判成“不通过”
+//
+// 计划基线 opts.expectedNetChanges 的形状是期望的网络改名集合：
+//   [{ from: 'NET_A', to: 'NET_B' }, …]（集合语义：一对改名覆盖它影响的所有引脚）
+// ---------------------------------------------------------------------------
+
+function renamedNetlist(overrides = {}) {
+  return goodVerification({
+    netlist: {
+      available: true,
+      beforePins: 8,
+      afterPins: 8,
+      added: [],
+      removed: [],
+      changed: [
+        { designator: 'U1', pinNumber: '1', before: 'NET_A', after: 'NET_B' },
+        { designator: 'U1', pinNumber: '2', before: 'NET_A', after: 'NET_B' },
+      ],
+      unchanged: false,
+      ...overrides,
+    },
+  });
+}
+
+test('网表：不传计划基线时保持旧行为（有差异即不通过），但说明列写清“无法判断是否符合计划”', () => {
+  const md = renderEcoReport(renamedNetlist());
+  const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
+  assert.ok(row, '报告必须有网表总览行');
+  assert.match(row, /不通过/);
+  assert.match(row, /未提供计划基线，无法判断是否符合计划/);
+  assert.match(md, /总体判定：\*\*不通过（网表）\*\*/);
+});
+
+test('网表：差异 ⊆ 计划基线时判「已比对（符合计划）」，总体不再因网表失败', () => {
+  const md = renderEcoReport(renamedNetlist(), {
+    expectedNetChanges: [{ from: 'NET_A', to: 'NET_B' }],
+  });
+  const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
+  assert.match(row, /已比对（符合计划）/);
+  assert.doesNotMatch(row, /不通过/);
+  assert.match(row, /命中 2 个引脚变化/);
+  assert.match(md, /与计划基线一致/);
+  assert.match(md, /总体判定：\*\*通过\*\*/, '只有符合计划的网表改动时，总体应是「通过」');
+});
+
+test('网表：出现超预期差异时判「不通过（偏离计划）」并逐条列出偏离项', () => {
+  const v = renamedNetlist({
+    changed: [
+      { designator: 'U1', pinNumber: '1', before: 'NET_A', after: 'NET_B' },
+      { designator: 'U1', pinNumber: '2', before: 'NET_A', after: 'NET_C' },
+    ],
+    added: [{ designator: 'U3', pinNumber: '16', net: 'NET_D' }],
+  });
+  const md = renderEcoReport(v, { expectedNetChanges: [{ from: 'NET_A', to: 'NET_B' }] });
+  const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
+  assert.match(row, /不通过（偏离计划）/);
+  assert.match(row, /偏离计划 2 项/);
+  assert.match(md, /偏离计划 2 项（计划基线 1 项网络改名，命中 1 个引脚变化）/);
+  assert.match(md, /网络变化 U1\.2 NET_A → NET_C（不在计划内）/);
+  assert.match(md, /新增引脚连接 U3\.16 → NET_D（不在计划内）/);
+  assert.match(md, /总体判定：\*\*不通过（网表）\*\*/);
+});
+
+test('网表：传了计划基线且无任何差异时判「未改动」', () => {
+  const md = renderEcoReport(renamedNetlist({ changed: [], unchanged: true }), {
+    expectedNetChanges: [{ from: 'NET_A', to: 'NET_B' }],
+  });
+  const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
+  assert.match(row, /未改动/);
+  assert.match(md, /与计划基线一致（无差异）/);
+});
+
+test('网表：计划基线传非法值（字符串 / null）时退回“未提供基线”，不把偏离判成通过', () => {
+  for (const bad of ['NET_A->NET_B', null, 42]) {
+    const md = renderEcoReport(renamedNetlist(), { expectedNetChanges: bad });
+    const row = md.split('\n').find((line) => line.startsWith('| 网表逐脚 diff |'));
+    assert.match(row, /不通过/, `基线=${JSON.stringify(bad)} 时不得判通过`);
+    assert.match(row, /未提供计划基线/);
+  }
+});
+
+
+// ---------------------------------------------------------------------------
 // 复审 Important 1：ERC 总览括注必须与门禁口径一致
 // ---------------------------------------------------------------------------
 

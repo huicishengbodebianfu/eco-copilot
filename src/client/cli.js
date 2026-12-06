@@ -55,8 +55,11 @@ function parseEnvelope(stdout) {
   return parsed;
 }
 
-async function resolveExecutable() {
-  const env = await detectCli();
+// 解析可执行文件，并**立即**过版本门：低于 4.1.94 的客户端连 --help 之外的命令都不该发，
+// 免得错误表现成难懂的接口异常。envProvider 只用于测试注入（默认走 detectCli）。
+async function resolveExecutable(envProvider = detectCli) {
+  const env = await envProvider();
+  assertSupported(env);
   if (!env.ok || !env.executable) {
     throw new Error(`UNSUPPORTED_CLIENT: ${env.reason || '未检测到可用的嘉立创EDA客户端'}`);
   }
@@ -151,15 +154,33 @@ async function modeQuery() {
   return mode;
 }
 
+// 在线模式（ONLINE）下 `createProject(fileFormat=EPRJ3)` 与本地文件夹工程都不可用，
+// open 注定失败或打开一个错的编辑器；先查模式可以把真正的原因说出来。
+async function assertOfflineMode(queryMode) {
+  const mode = await queryMode();
+  if (mode === 'ONLINE') {
+    throw new Error(
+      'UNSUPPORTED_MODE: 当前客户端处于在线模式（ONLINE）。需在客户端切到半离线（HALF_OFFLINE）或全离线（OFFLINE）模式：' +
+        '在线模式无法 createProject(fileFormat=EPRJ3)，也无法使用本地文件夹工程。',
+    );
+  }
+  return mode;
+}
+
 // 打开工程，成功返回 sessionId 字符串（不是整个信封）；失败直接抛错。
-async function openProject(projectPath, headless = true) {
+// deps 只用于测试注入（modeQuery / run），生产调用不传。
+async function openProject(projectPath, headless = true, deps = {}) {
+  const queryMode = typeof deps.modeQuery === 'function' ? deps.modeQuery : modeQuery;
+  const runCli = typeof deps.run === 'function' ? deps.run : run;
+  await assertOfflineMode(queryMode);
+
   const args = ['open'];
   if (typeof projectPath === 'string' && projectPath.trim()) {
     args.push('--path', projectPath.trim());
   }
   args.push('--headless', headless === false ? 'false' : 'true');
 
-  const r = await run(args);
+  const r = await runCli(args);
   if (!r.ok) {
     throw new Error(`OPEN_FAILED: ${(r.error && r.error.message) || 'open 返回 ok:false'}`);
   }
@@ -214,7 +235,9 @@ module.exports = {
   compareVersions,
   parseEnvelope,
   run,
+  resolveExecutable,
   assertSupported,
+  assertOfflineMode,
   doctor,
   modeQuery,
   openProject,

@@ -202,6 +202,18 @@ const IDENTITY_CODE = `${PRELUDE}
 const info = await waitProject(30000);
 const schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
 if (!schematics || !schematics.length) throw new Error('IDENTITY_FAILED: 工程内没有原理图');
+// 多原理图 / 多图页：v1 只读第一个原理图的第一页，继续跑会静默读一半工程。
+// 与其给出一个“看起来完整”的模型，不如在这里快速失败并列出发现的名字。
+const describe = (s) => {
+  const pages = (s.page || []).map((p) => p.name).filter(Boolean);
+  return s.name + '/' + (pages.length ? pages.join('、') : '（无图页）');
+};
+if (schematics.length > 1 || (schematics[0].page || []).length > 1) {
+  throw new Error(
+    'MODEL_UNSUPPORTED_MULTI_PAGE: v1 只支持单原理图单图页的工程，实际发现 ' +
+      schematics.length + ' 个原理图：' + schematics.map(describe).join('；'),
+  );
+}
 const schematic = schematics[0];
 const page = schematic.page && schematic.page[0];
 if (!page) throw new Error('IDENTITY_FAILED: 原理图 ' + schematic.name + ' 没有图页');
@@ -424,7 +436,20 @@ function isCopperLayer(layer) {
 
 // 工程标识：projectId + 第一张原理图/图页的名字。内部先 waitForReady（否则全是 undefined）。
 async function readIdentity(sessionId) {
-  const identity = await invokeCode(sessionId, IDENTITY_CODE, undefined, 'readIdentity');
+  let identity;
+  try {
+    identity = await invokeCode(sessionId, IDENTITY_CODE, undefined, 'readIdentity');
+  } catch (e) {
+    // 会话内的快速失败码（多原理图/多图页）要原样透出；否则调用方只看到 MODEL_INVOKE_FAILED，
+    // 分不清“读失败”和“这个工程 v1 不支持”。
+    const surfaced = /MODEL_UNSUPPORTED_MULTI_PAGE[^\n]*/.exec(String((e && e.message) || ''));
+    if (surfaced) {
+      const err = new Error(surfaced[0]);
+      err.code = 'MODEL_UNSUPPORTED_MULTI_PAGE';
+      throw err;
+    }
+    throw e;
+  }
   return {
     projectId: requireNonEmptyString(identity && identity.projectId, 'identity.projectId'),
     schematicName: requireNonEmptyString(identity && identity.schematicName, 'identity.schematicName'),
