@@ -411,6 +411,14 @@ function suggestStep(width, height) {
  *   有网段计入 lockedCount。
  * - component 的每个 pin、每个 via 位置都按障碍处理（输入形状不含尺寸，按最小障碍=所在格标记）。
  * - 任何非有限坐标都在建栅格前抛错，错误信息点名字段，绝不返回 NaN 造成的假栅格。
+ *
+ * 调用契约（Task 8 复审补充，仅声明语义，不改变行为）：
+ * 本函数会把 `components[].pins` 的每一个点都标成障碍（`blockCircle(x, y, 0)`）；
+ * 而 `predictNets()` 的第一条判据正是"任一焊盘自身 `isBlocked` → `cause:'BLOCKED'`"。
+ * 因此**同一次预测里，某个网络的端点焊盘不得同时作为 `components` 传进来**：
+ * 否则焊盘会挡住自己，结论恒为 `BLOCKED`，与真实可布通性无关。
+ * 需要把焊盘当端点时请传 `components: []`（或剔除作为端点的器件），
+ * 并保证端点在板框内、且不落在任何 track / via / 禁布区上。
  */
 function buildObstaclesFromProject(project) {
   const input = project || {};

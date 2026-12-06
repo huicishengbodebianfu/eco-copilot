@@ -2,18 +2,30 @@
 
 // TC3（端到端）：布通性预判必须"在动铜之前"给出结论，且**一个图元都不许改**。
 //
-// 场景：为一个换件后新增的连接做预判。TC3_KEEPOUT 是 fixtures/board 里记录在案、
-// 评审可以直接在客户端里复核的禁布区（fixtures/board/README.md「人为禁布区」一节）。
-// readBoard() 的契约**不含禁布区**，所以这里把该矩形显式编码成额外障碍，再交给
-// buildObstaclesFromProject —— 这是 TC3 实际生效的那条路径。
+// TC3 证明的是这条安全性质：**在预测器判"不可行"的前提下，工程零写入、语义哈希不变**
+// （以及判不可行时逐网络给出 cause）。它**不**证明"禁布区阻断/绕行"——算法层的 NO_PATH
+// 不可行性由 test/feasibility.test.js 的"墙"用例覆盖，两者分工不同，别混为一谈。
+//
+// 本轮复审确认的两个事实（决定了用例怎么写）：
+//   a) buildObstaclesFromProject 会把 components[].pins 每一点都当障碍，而 predictNets
+//      的第一条判据是"焊盘自身 isBlocked → BLOCKED"。所以**端点焊盘不得同时进入障碍集**，
+//      否则焊盘挡住自己、结论恒为 BLOCKED。本用例因此传 components: []，
+//      并由下面那条"契约正控"把这条钉住。
+//   b) fixtures/board 的 PCB 上没有任何已放置封装（pcb/PCB1.epcb2 里 COMPONENT 记录 = 0），
+//      现有焊盘坐标来自原理图源数据，且全部落在板框外（y∈[-505,-295] vs 板框 y0=-5）；
+//      TC3_KEEPOUT 也整块在板框外（y∈[-600,-500]）。所以本夹具上 feasible=false 的实测
+//      成因是"端点焊盘在板框外"，不是禁布区。这些量只进 t.diagnostic，不写成断言。
+//
+// 场景：为一个换件后新增的连接做预判。readBoard() 的契约**不含禁布区**，所以这里把
+// fixtures/board/README.md 记录的 TC3_KEEPOUT 矩形显式编码成额外障碍，再交给
+// buildObstaclesFromProject —— 这是 TC3 实际生效的那条输入路径（编码器本身有正控）。
 //
 // 断言：
-//   1) predictNets 判不可行（feasible:false），并逐网络给出 cause；
+//   1) predictNets 判不可行（feasible:false），逐网络 ok:false 且 cause 非空；
 //   2) 工程的语义哈希与改前一致（一个图元都没动）；
 //   3) 运行过程中没有任何写调用（child_process.execFile 记录器 + 逐文件字节哈希）。
 //
-// 另有一条**不碰客户端**的纯逻辑用例：验证禁布区矩形确实被编码成"整块填满"的障碍
-// （这是 TC3 的编码器正控；没有它，"显式传禁布区"就只是个装饰参数）。
+// 另有两条**不碰客户端**的纯逻辑用例：禁布区编码器正控、端点自挡契约正控。
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -129,6 +141,58 @@ test('TC3 编码器正控：禁布区矩形被编码成整块填满的障碍（�
 });
 
 // ---------------------------------------------------------------------------
+// 契约正控（合成板框，不碰客户端、绝不 skip）
+//
+// Task 8 复审揪出的坑：buildObstaclesFromProject 把 components[].pins 每一点都当障碍，
+// 而 predictNets 的第一条判据是"焊盘自身 isBlocked → BLOCKED"。两者叠加 = 焊盘挡住自己，
+// 于是**只要端点也进了障碍集，结论恒为 BLOCKED**，与真实可布通性无关。
+// 这条正控用最小合成几何把该契约钉住，也就是 TC3 真会话用例必须传 components: [] 的原因。
+// ---------------------------------------------------------------------------
+
+test('TC3 契约正控：端点焊盘同时作为障碍 → 必然 BLOCKED；剔除端点后同一网络可布通', () => {
+  const outline = { x0: 0, y0: 0, x1: 400, y1: 200 };
+  const padA = { x: 100, y: 100 };
+  const padB = { x: 300, y: 100 };
+  const nets = [{ name: 'CONTRACT_NET', pads: [padA, padB] }];
+
+  const withPinsAsObstacles = buildObstaclesFromProject({
+    components: [{ pins: [padA, padB] }],
+    tracks: [],
+    vias: [],
+    boardOutline: outline,
+    step: 10,
+  });
+  const withoutPins = buildObstaclesFromProject({
+    components: [],
+    tracks: [],
+    vias: [],
+    boardOutline: outline,
+    step: 10,
+  });
+
+  const blocked = predictNets({ grid: withPinsAsObstacles.grid, nets, maxNets: 10 });
+  assert.equal(
+    blocked.feasible,
+    false,
+    `TC3 契约正控失败：端点同时作为障碍时，期望必然判不可行，实际 feasible=${blocked.feasible}，perNet=${JSON.stringify(blocked.perNet)}`,
+  );
+  assert.equal(
+    blocked.perNet[0].cause,
+    'BLOCKED',
+    `TC3 契约正控失败：端点挡住自己时 cause 期望 BLOCKED，实际 ${JSON.stringify(blocked.perNet[0])}`,
+  );
+
+  const routable = predictNets({ grid: withoutPins.grid, nets, maxNets: 10 });
+  assert.equal(
+    routable.feasible,
+    true,
+    `TC3 契约正控失败：同一块板、同一条网络，把端点从障碍集剔除后应当可布通，实际 ` +
+      `feasible=${routable.feasible}，perNet=${JSON.stringify(routable.perNet)}` +
+      `（若这里不可行，说明"不可行"不是端点自挡造成的，TC3 的结论需要重写）`,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // 真会话（默认 skip）
 // ---------------------------------------------------------------------------
 
@@ -143,7 +207,11 @@ test(
       t.skip(`客户端不可用：${client.reason}`);
       return;
     }
-    await waitForIdleCliClient();
+    // 整包串行跑时，前面的 TC1/TC2 各自开过 headless 会话；客户端偶尔在切换工程后
+    // 短暂"open 成功但 readIdentity 90s 超时"。多等一会儿 + 多给两次重试，
+    // 避免把环境抖动报成 TC3 失败（真会话用例本就是 opt-in 的慢用例）。
+    await waitForIdleCliClient(120000);
+    await delay(1500);
 
     const project = makeTempProject('tc3');
     const treeBefore = hashTree(project.dir);
@@ -153,7 +221,7 @@ test(
 
     let sessionId = null;
     try {
-      const opened = await openSessionReady(project.projectFile);
+      const opened = await openSessionReady(project.projectFile, 5);
       sessionId = opened.sessionId;
       const identity = opened.identity;
 
@@ -172,9 +240,15 @@ test(
       );
 
       // ---- 显式把 TC3_KEEPOUT 作为额外障碍传入（readBoard 的契约不含禁布区）----
+      //
+      // 契约（Task 8 复审）：**同一次预测中，某网络的端点焊盘不得同时出现在障碍集里。**
+      // buildObstaclesFromProject 会把 components[].pins 的每一点标成障碍，而 predictNets
+      // 的第一条判据就是"焊盘自身 isBlocked → BLOCKED"；两者叠加会让焊盘挡住自己，
+      // 结论恒为 BLOCKED，与真实可布通性无关。
+      // 本用例的端点是 U1.1 / U2.1，因此 components 必须传 []（上面的契约正控把这条钉住了）。
       const keepout = keepoutTracks(TC3_KEEPOUT, STEP);
       const shared = {
-        components,
+        components: [],
         vias: board.vias,
         boardOutline: board.boardOutline,
         step: STEP,
@@ -202,14 +276,24 @@ test(
         false,
         `TC3 失败：predictNets 期望判不可行，实际 feasible=${prediction.feasible}，perNet=${JSON.stringify(prediction.perNet)}`,
       );
+      assert.equal(
+        prediction.perNet.length,
+        nets.length,
+        `TC3 失败：逐网络结果数量期望 ${nets.length}，实际 ${prediction.perNet.length}`,
+      );
       const first = prediction.perNet[0];
       assert.ok(
         first && first.ok === false,
         `TC3 失败：网络 TC3_NET 期望判为不可布通，实际 ${JSON.stringify(first)}`,
       );
+      assert.ok(
+        typeof first.cause === 'string' && first.cause.length > 0,
+        `TC3 失败：判不可行必须给出非空 cause，实际 ${JSON.stringify(first)}`,
+      );
 
-      // 实测原因必须如实记录：本夹具里焊盘落在板框外，Grid 对板外坐标一律 isBlocked。
-      // 这不是"禁布区阻断"，绝不能在报告里写成禁布区的功劳。
+      // ---- 以下只是"当前夹具长什么样"的实测记录：仅进诊断，不作为被测性质的断言 ----
+      // 焊盘/禁布区是否在板框外、显式禁布区对栅格有没有影响，都会随夹具改动而变；
+      // 把它们写成断言等于把夹具当前的坏状态固化成预期，夹具一修好就红。
       const padOutsideFrame = pads
         .map((pad) => ({
           x: pad.x,
@@ -222,9 +306,6 @@ test(
         }))
         .filter((pad) => pad.outside);
 
-      // 记录"显式传入的禁布区对栅格的实际影响"：矩形整体在板框外时 Grid 会早退，
-      // 障碍数组应当一字不差。若将来夹具修好（禁布区进板框内），这条断言会失败并
-      // 提醒维护者把 TC3 改写成"禁布区真正阻断"的用例。
       const keepoutOutsideFrame =
         TC3_KEEPOUT.y1 < board.boardOutline.y0 ||
         TC3_KEEPOUT.y0 > board.boardOutline.y1 ||
@@ -236,32 +317,21 @@ test(
           Buffer.from(baseObstacles.grid.obstacles),
           Buffer.from(keepoutObstacles.grid.obstacles),
         ) === 0;
+      const obstaclesAllFree = Buffer.from(keepoutObstacles.grid.obstacles).every((byte) => byte === 0);
 
       t.diagnostic(
         `TC3 实测：perNet=${JSON.stringify(prediction.perNet)}；` +
-          `blockedAt=${JSON.stringify(first && first.blockedAt)}；` +
+          `blockedAt=${JSON.stringify(first && first.blockedAt)}；cause=${JSON.stringify(first && first.cause)}；` +
           `板框=${JSON.stringify(board.boardOutline)}；` +
           `落在板框外的焊盘=${JSON.stringify(padOutsideFrame)}；` +
           `TC3_KEEPOUT 整块在板框外=${keepoutOutsideFrame}；` +
-          `显式禁布区对栅格零影响=${gridUnchanged}`,
+          `显式禁布区对栅格零影响=${gridUnchanged}；` +
+          `本用例障碍集全空=${obstaclesAllFree}（components 已传 []，端点不参与障碍）`,
       );
-
-      assert.equal(
-        padOutsideFrame.length,
-        pads.length,
-        `TC3 说明已失效：期望两个焊盘都落在板框外（这才是本次不可行的实测原因），` +
-          `实际只有 ${JSON.stringify(padOutsideFrame)} 在板框外。请重新核对夹具几何后再下结论。`,
-      );
-      assert.equal(
-        keepoutOutsideFrame,
-        true,
-        'TC3 说明已失效：TC3_KEEPOUT 现在落在板框内，请把本用例改写为"禁布区真正阻断走线"的场景' +
-          `（矩形 ${JSON.stringify(TC3_KEEPOUT)}，板框 ${JSON.stringify(board.boardOutline)}）`,
-      );
-      assert.equal(
-        gridUnchanged,
-        true,
-        'TC3 说明已失效：显式传入 TC3_KEEPOUT 后栅格障碍发生了变化 —— 请重写本断言与报告里的结论',
+      t.diagnostic(
+        'TC3 说明：本次 feasible=false 的成因是"端点焊盘落在板框外（Grid 对板外坐标恒 isBlocked）"，' +
+          '不是禁布区阻断；TC3 证明的是"预测器判不可行的前提下，工程零写入、语义哈希不变"这条安全性质。' +
+          '禁布区/绕行驱动的 NO_PATH 不可行性由 test/feasibility.test.js 的墙用例覆盖，两者分工不同。',
       );
 
       // ---- 语义哈希与逐文件字节哈希：一个图元都没动 ----
