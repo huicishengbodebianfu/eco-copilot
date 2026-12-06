@@ -589,7 +589,14 @@ test('缺 target 抛 INVALID_PLAN', () => {
 test('remap 指向不存在的引脚号抛 INVALID_PLAN', () => {
   const p = loadPlan('fixtures/plans/tc1-replace.json');
   p.remap = [{ fromPinNumber: '99', net: 'X' }];
-  assert.throws(() => validatePlan(p), /INVALID_PLAN/);
+  // 引脚号检查需要注入该器件的引脚号集合；缺省时按定案语义跳过（见下一条用例）
+  assert.throws(() => validatePlan(p, { pinNumbers: ['1','2','3','4','5','6','7','8'] }), /INVALID_PLAN/);
+});
+
+test('未注入引脚号集合时跳过引脚号检查（定案语义）', () => {
+  const p = loadPlan('fixtures/plans/tc1-replace.json');
+  p.remap = [{ fromPinNumber: '99', net: 'X' }];
+  assert.doesNotThrow(() => validatePlan(p));
 });
 
 test('同一计划两次加载产生相同指纹', () => {
