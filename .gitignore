@@ -7,3 +7,9 @@ node_modules/
 .superpowers/
 _probe/
 .scratch/
+
+# 内部交接文档（不进参赛仓库）
+任务.md
+
+# 竞品与合规调研（内部材料，不进参赛仓库）
+docs/research/
