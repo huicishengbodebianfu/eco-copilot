@@ -13,3 +13,6 @@ _probe/
 
 # 竞品与合规调研（内部材料，不进参赛仓库）
 docs/research/
+
+# 基准产物（本机测量，随时重新生成）
+bench/latest.json

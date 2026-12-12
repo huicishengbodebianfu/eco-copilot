@@ -1,0 +1,153 @@
+{
+  "createdAt": "2026-12-12T18:11:28.290Z",
+  "node": "v24.14.0",
+  "platform": "win32",
+  "budgetMs": 350,
+  "mergedFrom": 5,
+  "aggregate": "min-of-N",
+  "cases": {
+    "pipeline_full": {
+      "iters": 5,
+      "medianMs": 136.26000000163913,
+      "medianCpuMs": 110,
+      "meanMs": 136.26000000163913,
+      "p95Ms": 175.00099999830127,
+      "minMs": 130.88900000229478,
+      "opsPerSec": 7.338910905533323,
+      "digest": "c0542029542ec8cd833fe18a1172e7bd2aa8f10d50b9e02e737bc20c2f3267e5",
+      "desc": "离线主链路：快照 → 布通性 → BOM → 网表 → 报告"
+    },
+    "snapshot_boards": {
+      "iters": 30,
+      "medianMs": 12.546000000089407,
+      "medianCpuMs": 15,
+      "meanMs": 12.546000000089407,
+      "p95Ms": 19.306000001728535,
+      "minMs": 9.631000000983477,
+      "opsPerSec": 79.70667941916736,
+      "digest": "2600fce6425dde3d6183c6ce7f4eb7d6f1a5706a0f8d68c8a6b570c46c320799",
+      "desc": "快照：文件 sha256 + 语义哈希 + 几何哈希（真实夹具）"
+    },
+    "semanticHash_boards": {
+      "iters": 42,
+      "medianMs": 9.9510000012815,
+      "medianCpuMs": 15,
+      "meanMs": 9.9510000012815,
+      "p95Ms": 23.872000001370907,
+      "minMs": 7.344999998807907,
+      "opsPerSec": 100.49241280989037,
+      "digest": "a3d6050db0a8759d52cc9c10f2b3dc2cedf38468a5a180b63986d49bfb3602da",
+      "desc": "整目录语义哈希（真实夹具）"
+    },
+    "geomHash_boards": {
+      "iters": 107,
+      "medianMs": 2.9100000001490116,
+      "medianCpuMs": 0,
+      "meanMs": 2.9100000001490116,
+      "p95Ms": 5.848999999463558,
+      "minMs": 2.7339999973773956,
+      "opsPerSec": 343.642611666252,
+      "digest": "49db3a9d6a3d861b12c3759c017a2a820f60861a8ede8fbf9f2eaf7a86070d84",
+      "desc": "整目录几何哈希（真实夹具）"
+    },
+    "semanticKeys_esch2": {
+      "iters": 61,
+      "medianMs": 5.100000001490116,
+      "medianCpuMs": 16,
+      "meanMs": 5.100000001490116,
+      "p95Ms": 7.5760000012815,
+      "minMs": 4.954999998211861,
+      "opsPerSec": 196.07843131525888,
+      "digest": "02c515b1458b608e53792aff0dbc06c554f554c9d0d32d532deb210c16c6efcb",
+      "desc": "161 KB 记录流 → 语义排序键（解析 + 规范化 + 排序）"
+    },
+    "feas_build": {
+      "iters": 127,
+      "medianMs": 2.494999997317791,
+      "medianCpuMs": 0,
+      "meanMs": 2.494999997317791,
+      "p95Ms": 5.5,
+      "minMs": 2.3849999979138374,
+      "opsPerSec": 400.80160363728805,
+      "digest": "d9339495210f3742cc19277629664b65bef9ddc61ec2992fe6c85841633f9a55",
+      "desc": "建障碍栅格：~245 段铜 + 90 过孔（401×301 格）"
+    },
+    "feas_predict": {
+      "iters": 5,
+      "medianMs": 116.66000000014901,
+      "medianCpuMs": 109,
+      "meanMs": 116.66000000014901,
+      "p95Ms": 131.33599999919534,
+      "minMs": 110.63399999961257,
+      "opsPerSec": 8.571918395325927,
+      "digest": "861e96b7897297030af5f8d188810df17f8887e6c7fd2ae4fc94fc968454ee28",
+      "desc": "布通性预测：12 个网络 × 3 焊盘（401×301 格）"
+    },
+    "feas_full": {
+      "iters": 5,
+      "medianMs": 123.61700000241399,
+      "medianCpuMs": 78,
+      "meanMs": 123.61700000241399,
+      "p95Ms": 160.2800000011921,
+      "minMs": 117.30499999970198,
+      "opsPerSec": 8.089502252768407,
+      "digest": "aa91aa896b50b2067bfb4fe625a3444f3867cd1d953c0ca3f6f8fd02367bbe2e",
+      "desc": "建栅格 + 预测（产品实际调用序列）"
+    },
+    "bom_parse": {
+      "iters": 1211,
+      "medianMs": 0.24700000137090683,
+      "medianCpuMs": 0,
+      "meanMs": 0.24700000137090683,
+      "p95Ms": 0.4790000021457672,
+      "minMs": 0.24299999698996544,
+      "opsPerSec": 4048.58297348085,
+      "digest": "9940a6a5e612ce84181ef6bd7d10b4bb3528d7be60c44a8f8272b2c23abc114f",
+      "desc": "BOM 解析：260 行 UTF-16LE / TAB 分隔"
+    },
+    "bom_diff": {
+      "iters": 654,
+      "medianMs": 0.5040000006556511,
+      "medianCpuMs": 0,
+      "meanMs": 0.5040000006556511,
+      "p95Ms": 1.1540000028908253,
+      "minMs": 0.49699999764561653,
+      "opsPerSec": 1984.1269815458431,
+      "digest": "9f74351330435ec728fd777c045e7a17a2ffc5c8eb3b37a2a354f0a86ef59cf8",
+      "desc": "BOM 差分：260 行 vs 260 行"
+    },
+    "netlist_parse": {
+      "iters": 1255,
+      "medianMs": 0.2410000003874302,
+      "medianCpuMs": 0,
+      "meanMs": 0.2410000003874302,
+      "p95Ms": 0.4910000003874302,
+      "minMs": 0.23799999803304672,
+      "opsPerSec": 4149.377586690481,
+      "digest": "2705bd6ffb3d9453c630e485b12034bdd657eb6cdf53af5e211d95547e0734c9",
+      "desc": "网表解析：60 器件 × 8 脚 .enet"
+    },
+    "netlist_diff": {
+      "iters": 639,
+      "medianMs": 0.4780000001192093,
+      "medianCpuMs": 0,
+      "meanMs": 0.4780000001192093,
+      "p95Ms": 1.1310000009834766,
+      "minMs": 0.4749999977648258,
+      "opsPerSec": 2092.0502086832807,
+      "digest": "4895fe370ee8ec1ee976b30983a1a7e539b1b16c2346e3c67a8c8c0530616454",
+      "desc": "网表逐脚 diff：480 脚 vs 488 脚"
+    },
+    "report_render": {
+      "iters": 5000,
+      "medianMs": 0.024000000208616257,
+      "medianCpuMs": 0,
+      "meanMs": 0.024000000208616257,
+      "p95Ms": 0.04800000041723251,
+      "minMs": 0.022999998182058334,
+      "opsPerSec": 41666.66630448567,
+      "digest": "8a167015cb8efdf17db2091362fc18aa6d5cec170504a71619a0d28fd5a902b3",
+      "desc": "ECO 报告渲染（Markdown）"
+    }
+  }
+}

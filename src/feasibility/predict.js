@@ -3,10 +3,13 @@
 /**
  * 布通性预测（Task 2b）。
  *
- * 复用 `Grid`（src/feasibility/grid.js）作为唯一栅格：所有"能不能走"的判断都通过
- * `grid.isBlocked(世界坐标)` 完成，绝不直接读 `grid.obstacles`、也不靠 `cellOf` + 数组下标，
- * 因为 `NX = ceil((maxX-minX)/step)` 时末列的格心可能越过 maxX，直接读数组会把板外
- * 当成自由走廊而漏挡。
+ * 复用 `Grid`（src/feasibility/grid.js）作为唯一栅格："能不能走"的判定口径始终是
+ * `grid.isBlocked(格心世界坐标)`。本文件不在热路径上直接读 `grid.obstacles` 来替代
+ * 这个判定 —— 唯一读它的地方是 `buildFreeMask()`，它把 `isBlocked(格心)` 的结果预计算
+ * 成掩码，判定式与 `Grid.isBlocked` 逐字对应（板外格心仍然判 0，见 test 14）。
+ * 之所以要预计算：`NX = ceil((maxX-minX)/step)` 时末列的格心可能越过 maxX，逐格调
+ * `isBlocked` 才挡得住；而每段搜索都重复调一次 `toWorld` + `isBlocked`（还会分配数组）
+ * 是纯浪费，同一张栅格上一次预测内自由格是固定的。
  *
  * 算法：每个网络按「当前路径末点 → 最近未连通焊盘」的链式贪心逐段跑四邻域 A*。
  * 输出是一条首尾相接的连续折线（链式预估，不是最小生成树；用于可行性判断与量级
@@ -14,7 +17,18 @@
  * 代价用整数表示（步进 1 → 5，折向 0.6 → 3），f 值精确相等，优先级并列时再按
  * (cx, cy, dir) 做稳定次序比较。因此同一输入两次调用得到的 path / blockedAt 逐字节一致。
  *
- * 零运行时依赖：只用 Node 内置能力（本文件甚至不引额外模块，除 Grid）。
+ * 性能实现要点（输出与优化前逐字节一致，见 bench/differential.js 的逐字节对拍）：
+ * - 自由格掩码：每次 predictNets 只算一遍 `free[cy*NX+cx]`，替掉每段搜索的惰性逐格
+ *   判定（旧实现在 401×301 栅格上每次搜索要跑十万次 `toWorld`，每格还分配一个数组）。
+ * - 扁平二叉堆：三个可复用的 typed array（f / 并列键 / 状态号）。并列键打包成
+ *   `(cx*NY + cy)*4 + dir`，与 `(cx, cy, dir)` 字典序同序，所以"f 并列时比并列键"
+ *   是一次整数比较，不再有 `Math.floor` / `%` 解键。堆按需倍增，跨搜索/跨网络复用。
+ * - 只重置写过的状态：用 touched 列表代替 `gScore/parent/closed` 的整表 fill。
+ * - 闭合标记编码进 gScore 的负值（`-g-1`）：省掉独立的 closed 表及其重置。
+ * 这些只改"多快"，不改"搜索顺序"：f 并列仍按 (cx, cy, dir) 比较，邻居展开顺序仍是
+ * 东、南、西、北，NO_PATH 的 bestCx/bestCy/bestD2 记账与 blockedAt 公式一字未改。
+ *
+ * 零运行时依赖：只用 Node 内置能力（本文件除 Grid 外不引额外模块）。
  */
 
 const { Grid } = require('./grid');
@@ -26,12 +40,9 @@ const STEP_COST = 1 * SCALE;
 const TURN_COST = 3; // 0.6 × 5
 
 // 四邻域，固定展开顺序（东、南、西、北）→ 邻居遍历也是确定性的。
-const DIRS = [
-  [1, 0],
-  [0, 1],
-  [-1, 0],
-  [0, -1],
-];
+// 存成两个 Int8Array 而不是 [[dx,dy],...]：热路径上少一层数组取值。
+const DIR_X = new Int8Array([1, 0, -1, 0]);
+const DIR_Y = new Int8Array([0, 1, 0, -1]);
 
 // 缺省步长：10 mil = 0.254 mm。旧 KiCad 脚本按 0.254 mm 栅格布线，换算到本模块的
 // mil 世界坐标（见 grid.js）即 10 mil，两者等价。100 mm 见方板 → ceil(3937.0079/10)
@@ -42,43 +53,131 @@ const DEFAULT_STEP = 10;
 // 荒唐的 step，静默分配上百 MB 会表现为"程序卡死"，所以超限一律抛明确错误。
 const MAX_CELLS = 4000000;
 
-// A* scratch：按当前栅格尺寸一次性分配，之后每次搜索前 fill 重置复用。
-// 不这样做的话每段搜索都要重新分配 4 状态/格（≈52 B/格 + 1 B/格），
-// 护栏允许的 4e6 格板上单段就要 ~200 MB —— 护栏文案承诺的"避免上百 MB 静默分配"
-// 就只兑现给 Grid 了。复用后同一栅格上的多段/多网络预测不再反复分配。
+// 未访问过的 g 值哨兵。g 是整数（步进 5、折向 3），用 Int32Array 存：
+// gScore 是热数组，8 B/状态 → 4 B/状态让缓存足迹减半；闭合仍用负值编码（-g-1），
+// 所以"未访问 = 最大正整数"必须是一个永远不会作为合法 g 出现的值。
+const G_UNVISITED = 0x7fffffff;
+
+// A* scratch：按当前栅格尺寸一次性分配，之后跨段/跨网络复用。
+// 不这样做的话每段搜索都要重新分配 4 状态/格（gScore 4 B + parent 4 B + touched 4 B，
+// 即 48 B/格），护栏允许的 4e6 格板上单段就要 ~192 MB —— 护栏文案承诺的"避免上百 MB
+// 静默分配"就只兑现给 Grid 了。
+//
+// 各表语义：
+// - gScore[state]：状态 (格 × 4 方向) 的 g 值；**负值表示已闭合**（存 -g-1），
+//   未访问过是 `G_UNVISITED`。闭合编码进符号位，省掉独立的 closed 表。
+// - parent[state]：父状态号，-1 表示无（起点）。
+// - touched：本段搜索写过的状态号（每个状态至多记一次），下次搜索前只重置这些，
+//   代替三张表的整表 fill。
+// - heapF / heapTie / heapState：扁平二叉堆的三个平行数组（f 值、并列键、状态号）。
 const scratch = {
   cellCount: 0,
   gScore: null,
   parent: null,
-  closed: null,
-  cellState: null,
-  // 二叉堆用两个平行数组（状态号 / f 值），热路径不建对象；同样按"长度归零"复用。
-  heapStates: [],
-  heapFs: [],
+  touched: null,
+  touchedCount: 0,
+  heapF: null,
+  heapTie: null,
+  heapState: null,
 };
+
+// 堆的初始容量。真实场景（401×301 栅格、12 网络）峰值只有几千项，按需倍增即可。
+const HEAP_INITIAL = 256;
 
 function ensureScratch(cellCount) {
   if (scratch.cellCount !== cellCount) {
     scratch.cellCount = cellCount;
-    scratch.gScore = new Float64Array(cellCount * 4);
-    scratch.parent = new Int32Array(cellCount * 4);
-    scratch.closed = new Uint8Array(cellCount * 4);
-    scratch.cellState = new Uint8Array(cellCount);
+    scratch.gScore = new Int32Array(cellCount * 4).fill(G_UNVISITED);
+    scratch.parent = new Int32Array(cellCount * 4).fill(-1);
+    // 每个状态最多进一次 touched，容量 4 状态/格正好够。
+    scratch.touched = new Int32Array(cellCount * 4);
+    scratch.touchedCount = 0;
+    scratch.heapF = new Float64Array(HEAP_INITIAL);
+    scratch.heapTie = new Int32Array(HEAP_INITIAL);
+    scratch.heapState = new Int32Array(HEAP_INITIAL);
   }
   return scratch;
 }
 
-// ---- 单段 A* ----
+// ---- 自由格掩码 ----
 
-function manhattan(ax, ay, bx, by) {
-  return Math.abs(ax - bx) + Math.abs(ay - by);
+/**
+ * 一次性算出"格心是否可通行"的掩码：1 = 可走，0 = 不可走。
+ *
+ * 语义必须与逐格调用 `grid.isBlocked(grid.toWorld(cx, cy))` **完全等价**：
+ * 板外格心、落在障碍上的格一律 0；起点/终点格的放行由 findPath 临时覆盖掩码完成
+ * （所以这里不做任何"放行"特例）。
+ *
+ * - 真 `Grid` 实例：按与 `Grid.isBlocked` 逐字相同的判定式做算术快路径。
+ *   格心 `w = minX + (cx+0.5)*step`，先看 w 是否落在 [minX,maxX]/[minY,maxY]，
+ *   再按 `floor((w-minX)/step)` 夹紧到栅格内取障碍位 —— 与 isBlocked 内部完全一致，
+ *   因此末列格心越过 maxX 时依旧判 0（不会退化成"直读障碍数组"的漏挡）。
+ *   这两件事都只与 cx / cy 有关，按列/按行各算一次，逐格只剩一次数组查表。
+ * - 鸭子类型 grid：不猜它的内部尺寸语义，退回逐格 `toWorld` + `isBlocked`
+ *   （与旧实现同一套调用，只是提前一次算完）。
+ */
+function buildFreeMask(grid) {
+  const NX = grid.NX;
+  const NY = grid.NY;
+  const mask = new Uint8Array(NX * NY);
+
+  if (!(grid instanceof Grid)) {
+    let idx = 0;
+    for (let cy = 0; cy < NY; cy += 1) {
+      for (let cx = 0; cx < NX; cx += 1, idx += 1) {
+        const world = grid.toWorld(cx, cy);
+        mask[idx] = grid.isBlocked(world[0], world[1]) ? 0 : 1;
+      }
+    }
+    return mask;
+  }
+
+  const minX = grid.minX;
+  const minY = grid.minY;
+  const step = grid.step;
+  const maxX = grid.maxX;
+  const maxY = grid.maxY;
+  const obstacles = grid.obstacles;
+
+  const colOut = new Uint8Array(NX); // 该列格心是否已在板外
+  const colCell = new Int32Array(NX); // 该列格心夹紧后落在哪一列
+  for (let cx = 0; cx < NX; cx += 1) {
+    const wx = minX + (cx + 0.5) * step;
+    colOut[cx] = Number.isFinite(wx) && wx >= minX && wx <= maxX ? 0 : 1;
+    let cell = Math.floor((wx - minX) / step);
+    if (cell < 0) cell = 0;
+    else if (cell > NX - 1) cell = NX - 1;
+    colCell[cx] = cell;
+  }
+
+  let idx = 0;
+  for (let cy = 0; cy < NY; cy += 1) {
+    const wy = minY + (cy + 0.5) * step;
+    if (!(Number.isFinite(wy) && wy >= minY && wy <= maxY)) {
+      idx += NX;
+      continue;
+    }
+    let cell = Math.floor((wy - minY) / step);
+    if (cell < 0) cell = 0;
+    else if (cell > NY - 1) cell = NY - 1;
+    const rowBase = cell * NX;
+    for (let cx = 0; cx < NX; cx += 1, idx += 1) {
+      if (colOut[cx] === 0) {
+        mask[idx] = obstacles[rowBase + colCell[cx]] === 1 ? 0 : 1;
+      }
+    }
+  }
+  return mask;
 }
+
+// ---- 单段 A* ----
 
 /**
  * 在栅格上找从焊盘 from 到焊盘 to 的一段路径。
+ * `free` 是 buildFreeMask 的结果（本函数会临时把起点/终点格改成可走，退出前原样改回）。
  * 返回 { cells } 或 { blockedAt }（可行时必带 cells；不可行时给出"目标焊盘与最近可达格的中点"）。
  */
-function findPath(grid, from, to) {
+function findPath(grid, from, to, free) {
   const NX = grid.NX;
   const NY = grid.NY;
 
@@ -97,112 +196,111 @@ function findPath(grid, from, to) {
   const shared = ensureScratch(cellCount);
   const gScore = shared.gScore;
   const parent = shared.parent;
-  const closed = shared.closed;
-  const cellState = shared.cellState;
-  const heapStates = shared.heapStates;
-  const heapFs = shared.heapFs;
+  const touched = shared.touched;
 
-  // 复用前彻底重置：数组里不允许残留上一段搜索的状态。
-  gScore.fill(Infinity);
-  parent.fill(-1);
-  closed.fill(0);
-  cellState.fill(0);
-  heapStates.length = 0;
-  heapFs.length = 0;
+  // 复用前只重置上一段搜索写过的状态（不再对 4 状态/格的整表做 fill）。
+  const staleCount = shared.touchedCount;
+  for (let i = 0; i < staleCount; i += 1) {
+    const state = touched[i];
+    gScore[state] = G_UNVISITED;
+    parent[state] = -1;
+  }
+  let tc = 0;
 
-  // 格的可通行性缓存：0 未知 / 1 可通行 / 2 障碍。
   // 起点、终点格先按焊盘自身放行（焊盘已确认不在障碍上），这样末列格心越过 maxX
-  // 的极小概率情形不会误报 BLOCKED。
-  cellState[sy * NX + sx] = 1;
-  cellState[gy * NX + gx] = 1;
+  // 的极小概率情形不会误报 BLOCKED。掩码是本次预测共享的，退出前必须原样改回。
+  const startIdx = sy * NX + sx;
+  const goalIdx = gy * NX + gx;
+  const savedStart = free[startIdx];
+  const savedGoal = free[goalIdx];
+  free[startIdx] = 1;
+  free[goalIdx] = 1;
 
-  function isFreeCell(cx, cy) {
-    const idx = cy * NX + cx;
-    const known = cellState[idx];
-    if (known !== 0) return known === 1;
+  // ---- 扁平二叉堆（闭包捕获三张表与 heapSize，热路径无属性查找）----
+  let heapF = shared.heapF;
+  let heapTie = shared.heapTie;
+  let heapState = shared.heapState;
+  let heapSize = 0;
 
-    const world = grid.toWorld(cx, cy);
-    // 规则：只信 isBlocked(世界坐标)。板外坐标它恒为 true，末列越界也自然被挡。
-    const blocked = grid.isBlocked(world[0], world[1]);
-    cellState[idx] = blocked ? 2 : 1;
-    return !blocked;
-  }
-
-  function entryLess(i, j) {
-    const fi = heapFs[i];
-    const fj = heapFs[j];
-    if (fi !== fj) return fi < fj;
-    // f 并列时按 (cx, cy, dir) 比较，结果与插入顺序、对象键序无关。
-    const si = heapStates[i];
-    const sj = heapStates[j];
-    const ci = Math.floor(si / 4);
-    const cj = Math.floor(sj / 4);
-    const xi = ci % NX;
-    const xj = cj % NX;
-    if (xi !== xj) return xi < xj;
-    const yi = (ci - xi) / NX;
-    const yj = (cj - xj) / NX;
-    if (yi !== yj) return yi < yj;
-    return si % 4 < sj % 4;
-  }
-
-  function heapSwap(i, j) {
-    const state = heapStates[i];
-    heapStates[i] = heapStates[j];
-    heapStates[j] = state;
-    const f = heapFs[i];
-    heapFs[i] = heapFs[j];
-    heapFs[j] = f;
-  }
-
-  function heapPush(state, f) {
-    let i = heapStates.length;
-    heapStates.push(state);
-    heapFs.push(f);
+  function heapPush(state, f, tie) {
+    const end = heapSize; // 插入点：堆大小必须按"插入前的长度 + 1"推进
+    let i = end;
+    if (i >= heapF.length) {
+      // 倍增扩容：三张表一起换，容量只增不减，跨搜索复用。
+      const cap = heapF.length * 2;
+      const nextF = new Float64Array(cap);
+      const nextTie = new Int32Array(cap);
+      const nextState = new Int32Array(cap);
+      nextF.set(heapF);
+      nextTie.set(heapTie);
+      nextState.set(heapState);
+      heapF = shared.heapF = nextF;
+      heapTie = shared.heapTie = nextTie;
+      heapState = shared.heapState = nextState;
+    }
+    // 上浮：与旧实现的 entryLess 同义（key < parent 才继续，等价才停）。
     while (i > 0) {
       const p = (i - 1) >> 1;
-      if (!entryLess(i, p)) break;
-      heapSwap(i, p);
+      const pf = heapF[p];
+      if (f > pf || (f === pf && tie >= heapTie[p])) break;
+      heapF[i] = pf;
+      heapTie[i] = heapTie[p];
+      heapState[i] = heapState[p];
       i = p;
     }
+    heapF[i] = f;
+    heapTie[i] = tie;
+    heapState[i] = state;
+    // 注意：上浮会挪动元素，最终落点 i 可能远小于插入点；堆大小只按插入前长度 +1 推进。
+    heapSize = end + 1;
   }
 
   function heapPop() {
-    const top = heapStates[0];
-    const last = heapStates.length - 1;
-    if (last === 0) {
-      heapStates.pop();
-      heapFs.pop();
+    const top = heapState[0];
+    const n = heapSize - 1;
+    if (n === 0) {
+      heapSize = 0;
       return top;
     }
-
-    heapStates[0] = heapStates[last];
-    heapFs[0] = heapFs[last];
-    heapStates.pop();
-    heapFs.pop();
-
-    const n = heapStates.length;
+    // 末项搬到堆顶后下沉（"挖洞"写法：先拿在手里，比一次挪一格，比交换少一半写）。
+    const lastF = heapF[n];
+    const lastTie = heapTie[n];
+    const lastState = heapState[n];
+    const half = n >> 1;
     let i = 0;
-    for (;;) {
-      const left = i * 2 + 1;
-      const right = left + 1;
-      let smallest = i;
-      if (left < n && entryLess(left, smallest)) smallest = left;
-      if (right < n && entryLess(right, smallest)) smallest = right;
-      if (smallest === i) break;
-      heapSwap(i, smallest);
-      i = smallest;
+    while (i < half) {
+      let child = i * 2 + 1;
+      const right = child + 1;
+      if (right < n) {
+        const rf = heapF[right];
+        const cf = heapF[child];
+        if (rf < cf || (rf === cf && heapTie[right] < heapTie[child])) child = right;
+      }
+      const cf = heapF[child];
+      if (lastF < cf || (lastF === cf && lastTie < heapTie[child])) break;
+      heapF[i] = cf;
+      heapTie[i] = heapTie[child];
+      heapState[i] = heapState[child];
+      i = child;
     }
+    heapF[i] = lastF;
+    heapTie[i] = lastTie;
+    heapState[i] = lastState;
+    heapSize = n;
     return top;
   }
 
   // 起点：四个方向各放一个 g=0 的状态，首步不付折向罚。
-  const startBase = (sy * NX + sx) * 4;
-  const startH = SCALE * manhattan(sx, sy, gx, gy);
+  // 并列键 = (cx*NY + cy)*4 + dir，与 (cx, cy, dir) 字典序同序。
+  const startBase = (sy * NX + sx) << 2;
+  const startH = SCALE * (Math.abs(sx - gx) + Math.abs(sy - gy));
+  const startTie = (sx * NY + sy) << 2;
   for (let dir = 0; dir < 4; dir += 1) {
     const state = startBase + dir;
     gScore[state] = 0;
-    heapPush(state, startH);
+    touched[tc] = state;
+    tc += 1;
+    heapPush(state, startH, startTie + dir);
   }
 
   // "离目标格最近的已闭合格"：NO_PATH 时用它求 blockedAt。并列按 (cx, cy) 取小。
@@ -211,12 +309,13 @@ function findPath(grid, from, to) {
   let bestD2 = (sx - gx) * (sx - gx) + (sy - gy) * (sy - gy);
   let goalState = -1;
 
-  while (heapStates.length > 0) {
+  while (heapSize > 0) {
     const state = heapPop();
-    if (closed[state] === 1) continue;
-    closed[state] = 1;
+    const g = gScore[state];
+    if (g < 0) continue; // 已闭合
+    gScore[state] = -g - 1; // 标记闭合（负值编码），g 本身保留可读
 
-    const cellIndex = Math.floor(state / 4);
+    const cellIndex = state >> 2;
     const cx = cellIndex % NX;
     const cy = (cellIndex - cx) / NX;
 
@@ -232,26 +331,40 @@ function findPath(grid, from, to) {
       break;
     }
 
-    const prevDir = state % 4;
-    const baseG = gScore[state];
+    const prevDir = state & 3;
 
     for (let dir = 0; dir < 4; dir += 1) {
-      const nx = cx + DIRS[dir][0];
-      const ny = cy + DIRS[dir][1];
+      const nx = cx + DIR_X[dir];
+      const ny = cy + DIR_Y[dir];
       if (nx < 0 || nx >= NX || ny < 0 || ny >= NY) continue;
-      if (!isFreeCell(nx, ny)) continue;
+      const nidx = ny * NX + nx;
+      if (free[nidx] === 0) continue;
 
-      const nextState = (ny * NX + nx) * 4 + dir;
-      if (closed[nextState] === 1) continue;
+      const nextState = (nidx << 2) | dir;
+      const prevG = gScore[nextState];
+      if (prevG < 0) continue; // 已闭合
 
-      const nextG = baseG + STEP_COST + (dir === prevDir ? 0 : TURN_COST);
-      if (nextG < gScore[nextState]) {
+      const nextG = g + STEP_COST + (dir === prevDir ? 0 : TURN_COST);
+      if (nextG < prevG) {
+        if (prevG === G_UNVISITED) {
+          touched[tc] = nextState;
+          tc += 1;
+        }
         gScore[nextState] = nextG;
         parent[nextState] = state;
-        heapPush(nextState, nextG + SCALE * manhattan(nx, ny, gx, gy));
+        heapPush(
+          nextState,
+          nextG + SCALE * (Math.abs(nx - gx) + Math.abs(ny - gy)),
+          ((nx * NY + ny) << 2) | dir,
+        );
       }
     }
   }
+
+  // 恢复共享掩码与 touched 记账（无论走哪条返回路径都要执行）。
+  free[startIdx] = savedStart;
+  free[goalIdx] = savedGoal;
+  shared.touchedCount = tc;
 
   if (goalState < 0) {
     const world = grid.toWorld(bestCx, bestCy);
@@ -261,7 +374,7 @@ function findPath(grid, from, to) {
   const cells = [];
   let cursor = goalState;
   while (cursor !== -1) {
-    const cellIndex = Math.floor(cursor / 4);
+    const cellIndex = cursor >> 2;
     const cx = cellIndex % NX;
     const cy = (cellIndex - cx) / NX;
     cells.push([cx, cy]);
@@ -294,7 +407,7 @@ function appendSegmentPoints(points, grid, from, to, cells) {
   pushUnique(to.x, to.y);
 }
 
-function predictOneNet(grid, net) {
+function predictOneNet(grid, net, maskHolder) {
   const name = net.name;
   const pads = Array.isArray(net.pads) ? net.pads : [];
 
@@ -309,6 +422,12 @@ function predictOneNet(grid, net) {
       return { name, ok: false, cause: 'BLOCKED', blockedAt: [pads[i].x, pads[i].y] };
     }
   }
+
+  // 自由格掩码懒建：只有真要跑搜索时才建，SINGLE_PAD / BLOCKED 早退不做整板扫描。
+  if (maskHolder.mask === null) {
+    maskHolder.mask = buildFreeMask(grid);
+  }
+  const free = maskHolder.mask;
 
   // 链式续布：每段都从"当前路径末点"（tip）出发，去找离它最近的未连通焊盘。
   // 这样 path 是一条首尾相接的连续折线，消费端可以直接当折线渲染，不会出现
@@ -337,7 +456,7 @@ function predictOneNet(grid, net) {
     }
 
     const next = remaining[bestPos];
-    const segment = findPath(grid, pads[tip], pads[next]);
+    const segment = findPath(grid, pads[tip], pads[next], free);
     // 优先级 3：起终点都可通行，但中间被隔断。
     if (!segment.cells) {
       return { name, ok: false, cause: 'NO_PATH', blockedAt: segment.blockedAt };
@@ -365,6 +484,7 @@ function predictNets({ grid, nets, maxNets } = {}) {
   const limit = typeof maxNets === 'number' && !Number.isNaN(maxNets) ? maxNets : Infinity;
 
   // 优先级 0（全局）：超阈值不做任何搜索、不碰栅格、也不读焊盘坐标。
+  // 这条早退必须留在任何 `grid.*` 访问之前（test 3 用一调用就抛的 spy grid 锁住它）。
   if (netList.length > limit) {
     return {
       feasible: false,
@@ -372,7 +492,9 @@ function predictNets({ grid, nets, maxNets } = {}) {
     };
   }
 
-  const perNet = netList.map((net) => predictOneNet(grid, net));
+  // 掩码容器：本次预测内共享（同一栅格上所有网络段的自由格是同一份）。
+  const maskHolder = { mask: null };
+  const perNet = netList.map((net) => predictOneNet(grid, net, maskHolder));
   return { feasible: perNet.every((net) => net.ok), perNet };
 }
 
