@@ -48,6 +48,7 @@ EasyEDA Pro 4.1.126 已内置 rip-up & reroute、`RoutingNets`、`keepExisting` 
 | 运行模式 | **HALF_OFFLINE**（半离线）或 **OFFLINE**（全离线）；`ONLINE` 会被 `openProject` 直接拒绝（`UNSUPPORTED_MODE`） | HALF_OFFLINE |
 | Node.js | `>=21.0.0`（`package.json` 的 `engines`） | v24.14.0 |
 | 外部依赖 | 无。`dependencies: {}`，不需要 `npm install` | 已核实 |
+| Rust（可选） | **只有"重建 wasm 引擎"时才需要**：`cargo` + `wasm32-unknown-unknown`。运行、跑测试都不需要（产物 `src/feasibility/engine.wasm` 随仓库提供） | 1.100.1，本机重建通过 |
 
 **客户端不在默认路径时**（例如装在 `D:` 盘）：用环境变量指定，这是唯一的逃生口；否则程序只会报"未找到 lceda-pro"，看起来像没装。
 
@@ -111,7 +112,7 @@ node scripts/agent-plan.js --intent "把 U1 换成 MCU8B_SO8" --pin-numbers 1,2,
 
 **默认跑的真实结果**（本机实测，2026-12-06）：
 
-- `npm test` → **141 tests / 118 pass / 0 fail / 23 skipped，exit 0，本机 2.8–6.0s**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。新增的 `test/agent.test.js` 16 条全部打桩，零网络请求。
+- `npm test` → **166 tests / 143 pass / 0 fail / 23 skipped，exit 0**。23 条 skip 全部来自真会话门控：`test/client.test.js` 7 条（含 `detectCli` 的 `--help` 探测）、`test/model.test.js` 8 条、`test/execute.test.js` 7 条、`test/bom.test.js` 1 条。默认跑**不 spawn 任何客户端进程**：门控先于任何 `detectCli()` / `openProject` / 等待。`test/agent.test.js` 16 条全部打桩，零网络请求；`test/native.test.js` 11 条只做"Rust 引擎与 JS 参考实现逐字节等价"，同样零网络、零 spawn。
 - `npm run e2e` → **5 tests / 2 pass / 0 fail / 3 skipped，exit 0**。2 条 pass 是 TC3 的两条不碰客户端的契约正控；3 条 skip 是三个真会话案例。
 
 ### 真会话门控（两套变量，互不替代）
@@ -242,14 +243,16 @@ npm run test:real             # 两个变量都置 1 后再跑这个入口
 ## 11. 仓库结构
 
 ```text
-src/                    14 个模块，按层
+src/                    15 个模块，按层
 ├── snapshot.js             文档快照与语义哈希（ticket 无关化）
 ├── model/project.js        工程读取：器件 / 网络 / 引脚 / 板框
 ├── plan/planner.js         变更计划加载与校验（PlanError 错误码）
 ├── agent/providers.js      模型厂商预设与配置解析
 ├── agent/plan.js           一次性生成计划（validatePlan 校验 + 错误回喂重试）
 ├── feasibility/grid.js     栅格与障碍编码
-├── feasibility/predict.js  布通性预测（只算不写）
+├── feasibility/predict.js  布通性预测（只算不写；本文件是语义的参考实现）
+├── feasibility/native.js   Rust/WASM 引擎的桥（加载、二进制协议、回退判定）
+├── feasibility/engine.wasm Rust 引擎产物（32 KB，跨平台同一份）
 ├── client/detect.js        客户端探测（detectCli）
 ├── client/cli.js           客户端会话与调用封装
 ├── execute/compat.js       换型兼容性判定（引脚号集合等）
@@ -259,26 +262,36 @@ src/                    14 个模块，按层
 └── eco/report.js           ECO 报告
 scripts/snapshot-cli.js 快照 CLI（npm run snapshot）
 scripts/agent-plan.js   模型接入 CLI（npm run agent-plan；--help 不需要 key）
-test/                   12 个测试文件：9 个单元/集成（snapshot、feasibility-grid、
-                        feasibility、client、model、execute、bom、planner、agent）+ 3 个 e2e
-                        （tc1、tc2、tc3），另有 test/e2e/_helpers.js 共享夹具
+scripts/eco-check.js    体检与门禁 CLI（npm run check；check / guard / ledger 三个子命令）
+test/                   14 个测试文件：11 个单元/集成（snapshot、feasibility-grid、
+                        feasibility、native、check、client、model、execute、bom、planner、agent）
+                        + 3 个 e2e（tc1、tc2、tc3），另有 test/e2e/_helpers.js 共享夹具
 fixtures/
 ├── board/R1Spike.eprj3    基线工程：U1/U2/U3，32 引脚，4000×3000 mil 板框，
 │                          含一块可复现的 TC3_KEEPOUT 禁布区
 ├── mini/X.eprj3           最小工程夹具
 ├── plans/tc1-replace.json 冻结的换型计划（录制回放输入）
 ├── agent/sample-exchange.json  打桩生成的模型交互样例（synthetic:true，非真实记录）
+├── check/                 体检夹具：silent-short（引脚重合 + 3mil 走线）、floating-gnd（悬空焊盘）、ledger
 └── bom-before.csv / bom-after.csv   BOM 差分夹具
 docs/specs/              立项设计文档（含 §6 验收基线与 §7 风险清单）
 docs/api/                客户端 API 摘录：proj / sch / pcb
 docs/perf/               性能优化报告（口径、热点证据、等价性证据、边界）
+docs/check/              体检与门禁：规则表、退出码、护栏、边界
 docs/superpowers/plans/  本次实施计划
 bench/                   性能基准与等价性工具（bench/README.md 是方法学）
 ├── bench.js             13 个用例 + 计时框架（预热/校准/median/p95/cpu/digest）
 ├── ab.js                同进程交替 A/B（抗机器负载漂移的权威口径）
 ├── differential.js      旧实现（git 取出）与当前实现逐字节对拍
+├── native-differential.js  Rust 引擎与 JS 参考实现逐字节对拍
 ├── compare.js           基线与改后对比：digest 不等即失败
 └── scene.js             确定性场景生成（固定 seed）
+native/                  Rust 引擎（编译为 WebAssembly；native/README.md 是构建与 ABI 说明）
+├── Cargo.toml           布通性引擎，零 crate 依赖
+├── build.js             npm run build:wasm（两个 crate 一起编）
+├── src/{lib,grid,astar,proto}.rs   逐式移植自 src/feasibility/{grid,predict}.js
+└── check/               改版体检与门禁（评分/几何/并查集/报告/护栏/台账）
+    └── src/{lib,geom,model,rules,report,guard}.rs
 ```
 
 ## 12. 开发记录
@@ -323,3 +336,93 @@ EDA 客户端的前提下做回归，不做无法验证的改动。
 复现：`npm run bench`（全表）、`node bench/ab.js --rounds 15`（同进程交替 A/B，权威口径）、
 `node bench/differential.js --cases 300`（等价性）。方法学与噪声处理见 `bench/README.md`，
 完整分析见 `docs/perf/2026-12-13-performance-optimization.md`。
+
+## 14. Rust 加速：把最重的一段搬到 WebAssembly（2026-12-13）
+
+上一轮把最重的计算路径（栅格 A\* 布通性预判，占总耗时 85%）在 JS 里提速了 3.43×；
+这一轮**把同一套语义用 Rust 重写**，编译成 32 KB 的 WebAssembly，在 Node 进程内同步调用。
+公开 API 与输出**逐字节不变**。
+
+| 口径 | Rust 引擎 | JS 参考实现 | 倍数 |
+| --- | --- | --- | --- |
+| 布通性预测 `feas_predict`（12 网络 × 3 焊盘 / 401×301 格） | 14.5 ms | 34.5 ms | **2.39×** |
+| 建栅格 + 预测 `feas_full`（产品实际调用序列） | 16.0 ms | 39.9 ms | **2.49×** |
+| 建障碍栅格 `feas_build`（245 段铜 + 90 过孔） | 1.86 ms | 2.42 ms | 1.30× |
+
+同进程交替 A/B（`bench/ab.js`，权威口径）连跑 5 次：`feas_predict` **2.43× / 2.43× / 2.53× / 2.67× / 2.91×**（单次区间 2.13–3.38），
+`feas_full` **2.32× / 2.36× / 2.39× / 2.32× / 2.38×**，**每一轮 digest 全等**。
+叠加上一轮的 JS 优化，相对最初的实现（安静机器实测）：`feas_predict` **7.86×**、`feas_full` **7.48×**、
+端到端主链路 `pipeline_full` **5.09×**（机器有负载时会掉到 3× 量级，所以只把它当量级参考）。
+
+**稳定性实测**（同一份代码连续跑）：
+
+| 项 | 次数 | 结果 |
+| --- | --- | --- |
+| 完整测试套件 | 5 | 每次都 **166 tests / 143 pass / 0 fail / 23 skipped**，exit 0，2.08–2.78 s |
+| 引擎 vs JS 对拍（300 场景/次） | 4 | 每次都 **0 处不一致**（累计 1200 场景），非有限坐标每次一致 |
+| 同进程交替 A/B（11 轮/次） | 5 | 每次 digest 全等，方向一致（见上） |
+| 真实模型端点 | 3 | 每次都复现"首次校验失败 → 回喂 → 通过" |
+
+**为什么是 WebAssembly 而不是 N-API 或独立可执行文件**：本仓库有两条硬约束——
+`dependencies: {}` 不许破、默认测试套件**零 spawn 零网络**。N-API 插件在 Windows 上必须链
+`node.lib`（等于把重建绑到 node-gyp 体系上）；独立进程要 spawn，破坏第二条。
+wasm 同时满足两条，而且 `rust-lld` 随 rustc 分发，**重建不需要 Visual Studio / MinGW**
+（本机就没有），产物跨平台同一份、零 imports。代价是比原生库慢 1.3–2×，仍净胜 V8。
+
+**结构与纪律**：
+
+- `native/src/{grid,astar}.rs` 是 `src/feasibility/{grid,predict}.js` 的**逐式移植**：
+  判定式、浮点运算顺序、堆的并列次序、邻居展开顺序、`NO_PATH` 记账与 `blockedAt` 公式一字未改。
+- `src/feasibility/predict.js` 仍是**唯一语义来源**；它只多了一条分派：
+  真 `Grid` 实例先问引擎，引擎不可用 / 输入无法无损编码 / 栅格是鸭子类型 → 走原 JS 路径。
+  `TOO_MANY_NETS` 的全局早退**必须**留在 JS（它要在碰任何 `grid.*` 之前返回）。
+- 跨语言边界是**小端二进制协议**，f64 按 IEEE-754 位模式搬运，不做十进制文本往返，
+  所以"逐字节相同"不是"看起来一样"，而是同一个位模式。
+- 没有 Rust 工具链的机器照样 `npm test` 全绿（产物在仓库里）；改了 Rust 忘了重建，
+  `test/native.test.js` 会硬失败，不会静默退化成纯 JS。
+
+**怎么证明没改行为**：`node bench/native-differential.js --cases 300` —— 300 个固定 seed
+随机场景（末列格心越界、零宽/零长图形、焊盘落在障碍/板外、单焊盘、超阈值、NaN/±Infinity/−0）
+上引擎与 JS 参考实现**逐字节一致**，障碍位图逐格一致；`node bench/compare.js
+bench/baseline-before.json bench/latest.json` —— 13 个用例 digest 与**最初**的基线全部相同；
+`npm test` 166 tests / 143 pass / 0 fail / 23 skipped。
+
+**没做什么**：快照/语义哈希层没搬（只占 10%，且 20% 成本在 `JSON.parse`、29% 在 fs+sha256，
+搬过去也吃不到）；没换算法（桶队列/双向 A\* 会改搜索路径，与逐字节不变冲突）；
+没做多线程（会引入调度不确定性）；真会话路径没动（那是协议改动，本机无法回归）。
+
+复现：`npm run build:wasm`（重建引擎）、`node bench/native-differential.js --cases 300`（等价性）、
+`node bench/ab.js --rounds 11`（性能）。完整分析见 `docs/perf/2026-12-13-rust-wasm-feasibility.md`，
+构建与 ABI 说明见 `native/README.md`。
+
+## 15. 体检与门禁：eco-check（2026-12-13）
+
+把四家已冻结作品里最值钱的"门禁零件"抄成一套能接 CI 的检查器，**算法全在 Rust**（`native/check/`，编译成 wasm）。
+
+```bash
+npm run check -- check --model <工程模型.json> [--netlist <.enet>] [--format md|html|junit|brief|json]
+npm run check -- guard --before a.json --after b.json [--allow-add-trace] [--assert-unchanged]
+npm run check -- ledger --results fixtures/check/ledger
+```
+
+**六条规则**（口径来源已标）：`PIN-001` 引脚末端重合（refit `pinshort`，异网 error/同网 info）、
+`PIN-002` 走线端点落进异网焊盘（焊盘半径+线宽/2+6mil）、`PIN-003` 同器件引脚坐标重合、
+`NET-001` 焊盘级连通并查集（lceda-forge `connectivity`，悬空焊盘）、`DFM-001` 线宽 4/6 mil（lceda-forge 阈值）、
+`GEOM-001` 走线越出板框。
+
+**门禁**：`0 PASS / 1 FAIL / 2 UNMEASURED / 3 用法错误`；三态优先级 **FAIL > UNMEASURED > PASS**，
+"没测到"绝不写成"通过"。健康分 `max(0, 100 - Σ)`，`error 8 / warn 3 / info 1`（boardcheck 口径）。
+`--fail-on error|warn|none` 决定阈值；`--format junit` 让 GitHub Actions 直读。
+
+**护栏**：`guard` 把 refit 的"要动线就拒写"和 erespin 的"不改则原工程 0 字节变"做成可执行断言 ——
+`UNCHANGED / TRACE_ADDED / PINS_MOVED / REFUSE` 四态，`--assert-unchanged` 失败即退 1。
+
+**多厂商台账**：每厂商一份 JSON（`{runs:[{vendor,model,task,state,detail}]}`）合并成 markdown 表 + 三态计数，
+明确打印"UNMEASURED 不算通过"。
+
+**必须照实说的边界**：这套检查的几何口径要求"引脚坐标与走线坐标同空间"，而 `readProject` 现在给的是
+**原理图引脚坐标**（PCB 夹具无已放置封装，见 §8 限制 6）——所以它目前在**同空间输入**（合成/手工模型、
+或未来补上 PCB 焊盘源）下有效，**不能宣称已在真板上生效**；焊盘半径是参数（默认 10 mil）不是实测；
+并查集不含铺铜多边形，GND 大铜皮上的焊盘会误报悬空；规模超限时给 UNMEASURED 而不是硬算。
+
+细节见 `docs/check/2026-12-13-eco-check.md`，用例见 `test/check.test.js`（12 条）。

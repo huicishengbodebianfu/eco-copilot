@@ -224,12 +224,12 @@ node bench/compare.js bench/baseline-before.json bench/latest.json
 node bench/differential.js --cases 300
 
 # 性能（权威口径：同进程交替 A/B）
-node bench/ab.js --rounds 11 --rev HEAD
+node bench/ab.js --rounds 11 --rev 79e791f
 
 # 两个模式背靠背对比（同一个 bench，换引擎）
 node bench/bench.js --filter feas
 ECO_FEASIBILITY_ENGINE=js node bench/bench.js --filter feas
 ```
 
-> `bench/ab.js --rev HEAD` 的前提是"改动前"仍在 git 历史里。本轮未提交时 `HEAD` 就是改前版本；
-> 提交之后用 `--rev HEAD~1`。
+> `--rev` 要指向**本轮之前**的版本：`79e791f`（2026-12-13 02:35，「perf: 布通性预判提速 3.4 倍」，
+> 也就是 Rust 化之前的最后一个提交）。`bench/differential.js` 同理。
