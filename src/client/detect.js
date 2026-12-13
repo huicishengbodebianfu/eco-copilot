@@ -125,15 +125,27 @@ async function detectCliUncached() {
 
 // 单次进程内只探测一次，避免每个命令都多 spawn 一次 --help。
 let cached = null;
+let cachedAt = 0;
+let cachedOk = false;
+const FAILURE_TTL_MS = 5000;
+
 function detectCli() {
-  if (!cached) {
-    cached = detectCliUncached().catch((e) => ({
-      executable: '',
-      version: '',
-      distribution: 'lceda-pro',
-      ok: false,
-      reason: `探测客户端失败：${e.message}`,
-    }));
+  const expired = cached !== null && !cachedOk && Date.now() - cachedAt > FAILURE_TTL_MS;
+  if (cached === null || expired) {
+    cachedAt = Date.now();
+    cachedOk = false;
+    cached = detectCliUncached()
+      .then((env) => {
+        cachedOk = Boolean(env && env.ok === true);
+        return env;
+      })
+      .catch((e) => ({
+        executable: '',
+        version: '',
+        distribution: 'lceda-pro',
+        ok: false,
+        reason: `探测客户端失败：${e.message}`,
+      }));
   }
   return cached;
 }

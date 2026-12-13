@@ -615,7 +615,7 @@ async function readProject(dir) {
       identity,
     });
   } finally {
-    await closeSession(sessionId);
+    await closeSession(sessionId).catch(() => {});
   }
 }
 

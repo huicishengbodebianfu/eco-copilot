@@ -80,13 +80,13 @@ function resolveProvider(opts) {
   let name;
   let preset;
   if (provider) {
-    preset = PRESETS[provider];
-    if (!preset) {
+    if (!Object.prototype.hasOwnProperty.call(PRESETS, provider)) {
       throw new AgentError(
         'MODEL_PROVIDER_UNKNOWN',
         `未知的模型厂商 "${provider}"（可用: ${Object.keys(PRESETS).join(', ')}）`,
       );
     }
+    preset = PRESETS[provider];
     name = provider;
   } else if (explicitBaseUrl) {
     name = 'custom';

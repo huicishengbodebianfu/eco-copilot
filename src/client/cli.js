@@ -94,6 +94,11 @@ async function run(args, opts = {}) {
   if (err && err.killed) {
     throw new Error(`CLI_TIMEOUT: ${label} 超过 ${timeoutMs}ms 未返回，已终止子进程`);
   }
+  if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    throw new Error(
+      `CLI_OUTPUT_TOO_LARGE: ${label} 的信封超过 ${MAX_BUFFER} 字节上限，输出被截断（不是 JSON 解析问题）`,
+    );
+  }
   if (!stdout.trim() && err) {
     const detail = stderr.trim() ? `stderr（前 500 字符）：${stderr.slice(0, 500)}` : `未产生任何输出`;
     throw new Error(`CLI_FAILED: ${label} 执行失败（code=${err.code}）；${detail}`);
