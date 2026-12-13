@@ -80,7 +80,15 @@ const OPEN_SCHEMATIC = `
 const args = __CLI__.args || {};
 const identity = args.identity || null;
 const info = await ecoWaitProject(${WAIT_PROJECT_MS});
-const schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
+const schematics = await (async () => {
+  let list = await eda.dmt_Schematic.getAllSchematicsInfo();
+  const deadline = Date.now() + 30000;
+  while ((!Array.isArray(list) || list.length === 0) && Date.now() < deadline) {
+    await ecoSleep(300);
+    list = await eda.dmt_Schematic.getAllSchematicsInfo();
+  }
+  return list;
+})();
 let pageUuid = null;
 let matchedSchematic = null;
 let matchedPage = null;
@@ -105,8 +113,10 @@ if (!pageUuid) {
 const tab = await eda.dmt_EditorControl.openDocument(pageUuid);
 if (!tab) return { ok: false, code: 'DOC_OPEN_FAILED', message: '图页 ' + pageUuid + ' 打开失败' };
 let ready = false;
-for (let i = 0; i < 60; i += 1) {
-  if (await eda.dmt_EditorControl.waitForDocumentReady(tab, 5000)) { ready = true; break; }
+const readyDeadline = Date.now() + 30000;
+while (Date.now() < readyDeadline) {
+  const budget = Math.max(500, readyDeadline - Date.now());
+  if (await eda.dmt_EditorControl.waitForDocumentReady(tab, budget)) { ready = true; break; }
   await ecoSleep(300);
 }
 if (!ready) return { ok: false, code: 'DOC_NOT_READY', message: '图页 30s 内未就绪' };
@@ -191,7 +201,8 @@ try {
       'eco-bom', 'csv', undefined, undefined, undefined, undefined, undefined, chosen || undefined
     );
   } catch (e) {
-    variantError = String((e && e.message) || e);
+    variantError = '带变体调用失败，已回退默认变体：' + String((e && e.message) || e);
+    chosen = null;
     file = await eda.sch_ManufactureData.getBomFile('eco-bom', 'csv');
   }
   if (!file) {
@@ -364,8 +375,12 @@ try {
           const leaves = [];
           const walk = (nodes) => {
             for (const node of nodes || []) {
-              if (Array.isArray(node && node.list) && node.list.length) walk(node.list);
-              else if (node && typeof node === 'object') leaves.push(node);
+              if (Array.isArray(node && node.list)) {
+                if (node.list.length) walk(node.list);
+                else if (node && typeof node === 'object' && (node.errorType || node.ruleName)) leaves.push(node);
+                continue;
+              }
+              if (node && typeof node === 'object') leaves.push(node);
             }
           };
           if (Array.isArray(groups)) walk(groups);
@@ -509,7 +524,8 @@ function parseNetlistText(text) {
     const pinMap = component.pinInfoMap && typeof component.pinInfoMap === 'object' ? component.pinInfoMap : {};
     for (const pin of Object.values(pinMap)) {
       if (!pin || typeof pin !== 'object') continue;
-      const pinNumber = pin.number === undefined || pin.number === null ? '' : String(pin.number);
+      const rawPinNumber = pin.number === undefined || pin.number === null ? pin.pinNumber : pin.number;
+      const pinNumber = rawPinNumber === undefined || rawPinNumber === null ? '' : String(rawPinNumber);
       if (!pinNumber) continue;
       const net = pin.net === undefined || pin.net === null ? '' : String(pin.net);
       pins.push({ designator, pinNumber, net });

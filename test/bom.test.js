@@ -12,7 +12,7 @@ const path = require('node:path');
 
 const { parseBom, diffBom } = require('../src/verify/bom');
 const { renderEcoReport } = require('../src/eco/report');
-const { verify, captureBefore, compareNetlists, normalizeRatlineResult } = require('../src/verify/verify');
+const { verify, captureBefore, compareNetlists, parseNetlistText, normalizeRatlineResult } = require('../src/verify/verify');
 const { detectCli, doctor, run, openProject, closeSession } = require('../src/client/cli');
 const { snapshot } = require('../src/snapshot');
 const { readIdentity } = require('../src/model/project');
@@ -557,4 +557,66 @@ test('真会话：captureBefore → verify 汇总，BOM 为 UTF-16LE 实测', as
     if (session) await closeSession(session).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-13：跑完整链路时发现的两处缺陷，各补一条用例锁住
+// ---------------------------------------------------------------------------
+
+test('renderEcoReport 只给聚合计数、没给逐条明细时，不得声称「无违规项」', () => {
+  const md = renderEcoReport(
+    goodVerification({
+      erc: { available: true, counts: { fatalError: 0, error: 2, warn: 1, total: 3 }, items: [] },
+      drc: {
+        available: true,
+        categories: 2,
+        total: 7,
+        byType: {},
+        items: [],
+        ratlines: { available: true, count: 0, pages: 1, truncated: false },
+      },
+    }),
+  );
+
+  const detail = md.slice(md.indexOf('## 明细'));
+  assert.ok(!detail.includes('无违规项'), '聚合计数非零时明细区不得写「无违规项」');
+  assert.match(detail, /违规条目 2 项（未采集逐条明细）/);
+  assert.match(detail, /违规条目 7 条（未采集逐类明细）/);
+  assert.match(md, /不通过/);
+
+  // 反例：真的没有违规时仍要写「无违规项」，否则新分支会把「干净」也写成「未采集」。
+  const clean = renderEcoReport(goodVerification());
+  assert.match(clean.slice(clean.indexOf('## 明细')), /无违规项/);
+});
+
+function enetText(pinField) {
+  const doc = { components: {} };
+  for (let c = 0; c < 2; c += 1) {
+    const designator = `U${c + 1}`;
+    const pinInfoMap = {};
+    for (let p = 1; p <= 3; p += 1) {
+      pinInfoMap[String(p)] = { [pinField]: String(p), pinName: `P${p}`, net: `N${c}${p}` };
+    }
+    doc.components[designator] = { props: { Designator: designator }, pinInfoMap };
+  }
+  return JSON.stringify(doc);
+}
+
+test('parseNetlistText 兼容 .enet 引脚的 number 与 pinNumber 两种字段名', () => {
+  const byNumber = parseNetlistText(enetText('number'));
+  const byPinNumber = parseNetlistText(enetText('pinNumber'));
+
+  assert.equal(byNumber.available, true);
+  assert.equal(byPinNumber.available, true);
+  assert.equal(byNumber.pins.length, 6, '两种字段名都必须解析出全部引脚');
+  assert.deepEqual(byNumber.pins, byPinNumber.pins);
+  assert.deepEqual(byNumber.pins[0], { designator: 'U1', pinNumber: '1', net: 'N01' });
+
+  // number 优先：两个字段同时存在时以 number 为准（实测格式是主口径）。
+  const doc = JSON.parse(enetText('number'));
+  doc.components.U1.pinInfoMap['1'].pinNumber = '99';
+  const both = parseNetlistText(JSON.stringify(doc));
+  assert.equal(both.pins.filter((pin) => pin.designator === 'U1').length, 3);
+  assert.equal(both.pins.some((pin) => pin.pinNumber === '99'), false);
+  assert.equal(both.pins.some((pin) => pin.designator === 'U1' && pin.pinNumber === '1'), true);
 });

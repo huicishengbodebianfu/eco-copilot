@@ -14,7 +14,7 @@
       "p95Ms": 175.00099999830127,
       "minMs": 130.88900000229478,
       "opsPerSec": 7.338910905533323,
-      "digest": "c0542029542ec8cd833fe18a1172e7bd2aa8f10d50b9e02e737bc20c2f3267e5",
+      "digest": "fd932f5d6df613cb30ca1f76d8a878a8dab3e52901f3162d806e036a1f44ef00",
       "desc": "离线主链路：快照 → 布通性 → BOM → 网表 → 报告"
     },
     "snapshot_boards": {
@@ -124,7 +124,7 @@
       "p95Ms": 0.4910000003874302,
       "minMs": 0.23799999803304672,
       "opsPerSec": 4149.377586690481,
-      "digest": "2705bd6ffb3d9453c630e485b12034bdd657eb6cdf53af5e211d95547e0734c9",
+      "digest": "3c8aee84e48938b4ebeaa6ef7271101e43b6621f5e530202804ea9764c74f45d",
       "desc": "网表解析：60 器件 × 8 脚 .enet"
     },
     "netlist_diff": {
@@ -135,7 +135,7 @@
       "p95Ms": 1.1310000009834766,
       "minMs": 0.4749999977648258,
       "opsPerSec": 2092.0502086832807,
-      "digest": "4895fe370ee8ec1ee976b30983a1a7e539b1b16c2346e3c67a8c8c0530616454",
+      "digest": "cabdc9225fa16e5b413be7ed0d902fffe19780b89deaa8bdae278cd626f83744",
       "desc": "网表逐脚 diff：480 脚 vs 488 脚"
     },
     "report_render": {
@@ -146,8 +146,10 @@
       "p95Ms": 0.04800000041723251,
       "minMs": 0.022999998182058334,
       "opsPerSec": 41666.66630448567,
-      "digest": "8a167015cb8efdf17db2091362fc18aa6d5cec170504a71619a0d28fd5a902b3",
+      "digest": "afa23066d1b65a12f76e88c9103f7b7db9df6098a0f1604104be39c4be35c2a5",
       "desc": "ECO 报告渲染（Markdown）"
     }
-  }
+  },
+  "digestNote": "2026-12-13 重取样 4 个 digest，原因是修掉两处缺陷，不是性能或可行性语义变化：\n(1) bench/scene.js 的合成网表把引脚号字段从 pinNumber 改为 number（对齐 verify.js 的 .enet 解析契约），\n    此前 netlist_parse / netlist_diff 实际解析出 0 个引脚（用例空转，180 个引脚一条都没进断言）；\n(2) 报告修掉「聚合计数非零却写无违规项」与「两侧都无数据却写持平」，report_render 与 pipeline_full 的文本随之变化。\n受影响：pipeline_full / netlist_parse / netlist_diff / report_render。\nfeas_build / feas_predict / feas_full 的 digest 未变 —— Rust 移植的逐字节等价结论不受影响。",
+  "digestNoteAt": "2026-12-13"
 }

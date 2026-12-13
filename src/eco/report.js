@@ -25,6 +25,10 @@ function text(value, fallback = DASH) {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
 }
 
+function cellText(value, fallback = DASH) {
+  return text(value, fallback).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 /**
  * 飞线两个计数都摆出来：分页累加值（实际读到的条目数）与客户端 `page.total`。
  * 两者不一致时 `ratlines.available` 已被 verify 降级为 false，这里负责让报告
@@ -271,7 +275,7 @@ function renderEcoReport(v, opts = {}) {
   const lines = [];
   lines.push('# ECO 复验报告');
   lines.push('');
-  lines.push(`- 生成时间：${text(meta.generatedAt, new Date().toISOString())}`);
+  lines.push(`- 生成时间：${text(meta.generatedAt, DASH)}`);
   if (meta.identity && meta.identity.projectId) {
     lines.push(`- 工程：${meta.identity.projectId}`);
     lines.push(`- 原理图 / 图页：${text(meta.identity.schematicName)} / ${text(meta.identity.pageName)}`);
@@ -305,7 +309,7 @@ function renderEcoReport(v, opts = {}) {
         ? `实测 ${num(ratlines.count)} 条（分页 ${num(ratlines.pages)} 次${ratlines.truncated ? '，已达分页上限' : ''}）${
             typeof ratlines.clientTotal === 'number' ? `；客户端 total ${num(ratlines.clientTotal)} 条` : ''
           }`
-        : `${text(ratlines.reason, '未执行飞线计数')}${
+        : `${cellText(ratlines.reason, '未执行飞线计数')}${
             ratlineNumbers(ratlines) ? `（${ratlineNumbers(ratlines)}）` : ''
           }`
     } |`,
@@ -317,7 +321,7 @@ function renderEcoReport(v, opts = {}) {
     `| BOM 差分 | ${bomStatus(bom)} | ${
       bom.available === true && bom.diff
         ? `新增 ${num((bom.diff.added || []).length)} / 移除 ${num((bom.diff.removed || []).length)} / 数量变化 ${num((bom.diff.changed || []).length)} / 未变 ${num(bom.diff.unchanged)}`
-        : text(bom.reason || bom.diffReason, '未执行')
+        : cellText(bom.reason || bom.diffReason, '未执行')
     } |`,
   );
   lines.push(
@@ -339,10 +343,16 @@ function renderEcoReport(v, opts = {}) {
   lines.push('| --- | --- | --- | --- |');
   const bomBefore = typeof bom.beforeCount === 'number' ? bom.beforeCount : DASH;
   const bomAfter = typeof bom.afterCount === 'number' ? bom.afterCount : DASH;
-  lines.push(`| BOM 条目（聚合后） | ${num(bomBefore)} | ${num(bomAfter)} | ${bomBefore === bomAfter ? '持平' : '有变化'} |`);
+  const bomCompared = typeof bom.beforeCount === 'number' && typeof bom.afterCount === 'number';
+  lines.push(
+    `| BOM 条目（聚合后） | ${num(bomBefore)} | ${num(bomAfter)} | ${
+      bomCompared ? (bomBefore === bomAfter ? '持平' : '有变化') : '未比对'
+    } |`,
+  );
+  const pinsCompared = typeof netlist.beforePins === 'number' && typeof netlist.afterPins === 'number';
   lines.push(
     `| 网表引脚数 | ${num(netlist.beforePins)} | ${num(netlist.afterPins)} | ${
-      netlist.beforePins === netlist.afterPins ? '持平' : '有变化'
+      pinsCompared ? (netlist.beforePins === netlist.afterPins ? '持平' : '有变化') : '未比对'
     } |`,
   );
   lines.push(`| ERC fatalError / error / warn | 未采集 | ${num(counts.fatalError)} / ${num(counts.error)} / ${num(counts.warn)} | ${DASH} |`);
@@ -363,7 +373,13 @@ function renderEcoReport(v, opts = {}) {
   if (erc.available === true) {
     const items = erc.items || [];
     if (!items.length) {
-      lines.push('- 无违规项');
+      const counts = erc.counts || {};
+      const errorCount = (counts.fatalError || 0) + (counts.error || 0);
+      if (errorCount > 0) {
+        lines.push(`- 违规条目 ${num(errorCount)} 项（未采集逐条明细）`);
+      } else {
+        lines.push('- 无违规项');
+      }
     } else {
       for (const item of items.slice(0, 50)) {
         lines.push(`- [${text(item.type, 'unknown')}] ${text(item.rule, '未知规则')}${item.net ? `（网络 ${item.net}）` : ''}`);
@@ -380,7 +396,11 @@ function renderEcoReport(v, opts = {}) {
     const byType = drc.byType || {};
     const keys = Object.keys(byType);
     if (!keys.length) {
-      lines.push('- 无违规项');
+      if ((drc.total || 0) > 0) {
+        lines.push(`- 违规条目 ${num(drc.total)} 条（未采集逐类明细）`);
+      } else {
+        lines.push('- 无违规项');
+      }
     } else {
       for (const key of keys) lines.push(`- ${key}：${num(byType[key])} 条`);
     }
@@ -425,6 +445,7 @@ function renderEcoReport(v, opts = {}) {
   if (bom.available === true) {
     lines.push(`- 编码：${text(bom.encoding, '未知')}${bom.size !== undefined ? `，${num(bom.size)} 字节` : ''}`);
     lines.push(`- 装配变量：${bom.variant ? `${text(bom.variant.text, '未命名')}（${text(bom.variant.value, '?')}）` : '未固定（客户端默认）'}`);
+  if (bom.variantError) lines.push(`- 装配变量回退原因：${text(bom.variantError, '—')}`);
     for (const line of bomChangeLines(bom)) lines.push(line);
   } else {
     lines.push(`- 未验证：${text(bom.reason, '未执行')}`);

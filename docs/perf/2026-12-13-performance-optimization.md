@@ -85,7 +85,7 @@ NO_PATH 的 `bestCx/bestCy/bestD2` 记账与 `blockedAt` 公式原样保留。
 
 | 证据 | 结论 |
 | --- | --- |
-| `node --test --test-concurrency=1 test/*.test.js` | **141 tests / 118 pass / 0 fail / 23 skipped**（skip 全部来自真会话门控） |
+| `node --test --test-concurrency=1 test/*.test.js` | **141 tests / 118 pass / 0 fail / 23 skipped**（skip 全部来自真会话门控；Rust 轮次之后为 154/131，见 `2026-12-13-rust-wasm-feasibility.md`） |
 | `node bench/differential.js --cases 300` | `predictNets` 300 场景 0 处不一致；`buildObstacles` 300 场景 0 处不一致；含确定性复跑 |
 | `node bench/compare.js ...` | 13 个用例 **digest 全部 OK**，退出码 0，无回退 |
 | `node bench/ab.js --rounds 15` | 每一轮 digest 全等（同进程、同输入、交替计时） |

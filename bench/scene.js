@@ -123,7 +123,7 @@ function syntheticNetlist({ components = 60, pins = 8 } = {}) {
     const pinInfoMap = {};
     for (let p = 1; p <= pins; p += 1) {
       pinInfoMap[String(p)] = {
-        pinNumber: String(p),
+        number: String(p),
         pinName: `P${p}`,
         net: `NET_${(c * pins + p) % 97}`,
       };
