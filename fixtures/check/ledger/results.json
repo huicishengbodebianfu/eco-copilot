@@ -1,0 +1,1 @@
+{"runs":[{"vendor":"magpie","model":"deepseek-v4.1-flash:free","task":"plan-fix-u1","state":"PASS","detail":"attempts=2"},{"vendor":"openai","model":"gpt-4o-mini","task":"plan-fix-u1","state":"UNMEASURED","detail":"未配置 key"}]}

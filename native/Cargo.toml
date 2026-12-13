@@ -1,0 +1,19 @@
+[package]
+name = "eco-feasibility"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "eco-copilot 布通性引擎（Rust → WebAssembly），零 crate 依赖"
+
+[lib]
+crate-type = ["cdylib"]
+
+# 说明：目标只有 wasm32-unknown-unknown 一个。它不需要 C 工具链（rust-lld 随 rustc 一起分发），
+# 因此本地/CI 只要能跑 cargo 就能重建，不必安装 Visual Studio 或 MinGW。
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,117 @@
+{
+  "identity": {
+    "projectId": "smoke",
+    "schematicName": "S1",
+    "pageName": "P1"
+  },
+  "components": [
+    {
+      "designator": "J1",
+      "pins": [
+        {
+          "pinNumber": "1",
+          "x": 350,
+          "y": 120
+        },
+        {
+          "pinNumber": "2",
+          "x": 300,
+          "y": 200
+        },
+        {
+          "pinNumber": "3",
+          "x": 300,
+          "y": 240
+        },
+        {
+          "pinNumber": "4",
+          "x": 300,
+          "y": 280
+        }
+      ]
+    },
+    {
+      "designator": "U3",
+      "pins": [
+        {
+          "pinNumber": "1",
+          "x": 500,
+          "y": 120
+        },
+        {
+          "pinNumber": "2",
+          "x": 350,
+          "y": 120
+        },
+        {
+          "pinNumber": "3",
+          "x": 500,
+          "y": 200
+        },
+        {
+          "pinNumber": "4",
+          "x": 500,
+          "y": 240
+        }
+      ]
+    },
+    {
+      "designator": "R1",
+      "pins": [
+        {
+          "pinNumber": "1",
+          "x": 620,
+          "y": 120
+        },
+        {
+          "pinNumber": "2",
+          "x": 700,
+          "y": 120
+        }
+      ]
+    }
+  ],
+  "tracks": [
+    {
+      "netName": "GND",
+      "layer": 1,
+      "x1": 350,
+      "y1": 120,
+      "x2": 300,
+      "y2": 120,
+      "width": 8
+    },
+    {
+      "netName": "VBUS",
+      "layer": 1,
+      "x1": 500,
+      "y1": 120,
+      "x2": 640,
+      "y2": 120,
+      "width": 8
+    },
+    {
+      "netName": "SIG",
+      "layer": 1,
+      "x1": 620,
+      "y1": 120,
+      "x2": 700,
+      "y2": 120,
+      "width": 3
+    }
+  ],
+  "vias": [
+    {
+      "netName": "GND",
+      "x": 300,
+      "y": 200,
+      "diameter": 24
+    }
+  ],
+  "boardOutline": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 900,
+    "y1": 600
+  }
+}

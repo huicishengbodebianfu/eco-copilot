@@ -16,3 +16,6 @@ docs/research/
 
 # 基准产物（本机测量，随时重新生成）
 bench/latest.json
+
+# Rust 构建产物（产物 src/feasibility/engine.wasm 要进仓库，中间目录不进）
+native/**/target/

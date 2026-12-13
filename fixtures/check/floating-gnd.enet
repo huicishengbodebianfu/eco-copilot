@@ -1,0 +1,1 @@
+{"components":{"U1":{"props":{"Designator":"U1"},"pinInfoMap":{"4":{"number":"4","net":"GND"},"5":{"number":"5","net":"GND"}}},"C1":{"props":{"Designator":"C1"},"pinInfoMap":{"1":{"number":"1","net":"GND"}}},"C2":{"props":{"Designator":"C2"},"pinInfoMap":{"1":{"number":"1","net":"GND"}}}}}

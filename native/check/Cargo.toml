@@ -1,0 +1,16 @@
+[package]
+name = "eco-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "eco-copilot 改版体检与门禁（Rust → WebAssembly），零 crate 依赖"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

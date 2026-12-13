@@ -28,10 +28,11 @@
  * 这些只改"多快"，不改"搜索顺序"：f 并列仍按 (cx, cy, dir) 比较，邻居展开顺序仍是
  * 东、南、西、北，NO_PATH 的 bestCx/bestCy/bestD2 记账与 blockedAt 公式一字未改。
  *
- * 零运行时依赖：只用 Node 内置能力（本文件除 Grid 外不引额外模块）。
+ * 零运行时依赖：只用 Node 内置能力（本文件除 Grid 与 native 桥外不引额外模块）。
  */
 
 const { Grid } = require('./grid');
+const native = require('./native');
 
 // 代价放大 5 倍后全部为整数：步进 1 → 5，折向罚 0.6 → 3。
 // 这样堆里的 f 值不会因为浮点尾差把本应并列的两个状态排出不同结果。
@@ -51,7 +52,7 @@ const DEFAULT_STEP = 10;
 
 // 栅格格数上限：4_000_000 格 ≈ 4 MB 的 Uint8Array。默认值正确不代表调用方不会传一个
 // 荒唐的 step，静默分配上百 MB 会表现为"程序卡死"，所以超限一律抛明确错误。
-const MAX_CELLS = 4000000;
+const MAX_CELLS = native.MAX_CELLS;
 
 // 未访问过的 g 值哨兵。g 是整数（步进 5、折向 3），用 Int32Array 存：
 // gScore 是热数组，8 B/状态 → 4 B/状态让缓存足迹减半；闭合仍用负值编码（-g-1），
@@ -492,6 +493,11 @@ function predictNets({ grid, nets, maxNets } = {}) {
     };
   }
 
+  if (grid instanceof Grid && Object.getPrototypeOf(grid) === Grid.prototype) {
+    const accelerated = native.predictNets({ grid, nets: netList });
+    if (accelerated) return accelerated;
+  }
+
   // 掩码容器：本次预测内共享（同一栅格上所有网络段的自由格是同一份）。
   const maskHolder = { mask: null };
   const perNet = netList.map((net) => predictOneNet(grid, net, maskHolder));
@@ -612,14 +618,22 @@ function buildObstaclesFromProject(project) {
 
   let lockedCount = 0;
   let netlessCount = 0;
-
   for (let i = 0; i < tracks.length; i += 1) {
-    const track = tracks[i];
-    if (track.netName) {
+    if (tracks[i].netName) {
       lockedCount += 1;
     } else {
       netlessCount += 1;
     }
+  }
+
+  const accelerated = native.buildObstacles(grid, { tracks, vias, components });
+  if (accelerated) {
+    grid.obstacles = accelerated;
+    return { grid, lockedCount, netlessCount };
+  }
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
     grid.blockSegment(track.x1, track.y1, track.x2, track.y2, track.width / 2);
   }
 

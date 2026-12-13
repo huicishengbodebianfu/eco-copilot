@@ -99,6 +99,27 @@ node bench/differential.js --cases 200
 > 默认 `--rev HEAD`；要对比更早的版本用 `--rev <commit>`。
 > 对拍只覆盖 `src/feasibility/**`。
 
+### (d) 引擎与参考实现的逐字节对拍（`bench/native-differential.js`）
+
+Rust/WebAssembly 引擎与 `src/feasibility/predict.js` 的 JS 参考实现，是**同一版本的两种实现**。
+它们之间没有 git 可依赖（两边都在工作区里），所以对拍靠"同进程切模式"：
+
+```bash
+node bench/native-differential.js --cases 300
+#   predictNets    : 300 场景，0 处不一致（原生接管 300；可行 … / NO_PATH … / BLOCKED … / SINGLE_PAD … / TOO_MANY …）
+#   buildObstacles : 300 场景，0 处不一致（逐格位图比对）
+#   非有限坐标     : 一致（NaN / ±Infinity / -0）
+```
+
+场景生成复用 `differential.js` 的 `makeScene`（同一个固定 seed 表），另外自带一批
+`buildObstaclesFromProject` 的随机工程（含零长线段、宽度 0、板框外的整段、板框角上的 pin）。
+`native.js` 的模式开关（`auto` / `js` / `wasm`）就是给这条对拍用的：
+`auto` 是引擎，`js` 是参考实现，两者输出必须逐字节相同。
+
+退出码：`0` 一致、`2` 有差异、`3` 引擎不可用（对拍无意义，**不能算通过**）。
+
+> 与 `(c)` 的分工：`(c)` 证明"重构没改 JS 的行为"，`(d)` 证明"移植没改行为"。两者互为补集。
+
 ## 3. 本次优化的结果
 
 | 口径 | 优化前 | 优化后 | 倍数 |
@@ -108,6 +129,11 @@ node bench/differential.js --cases 200
 | 建栅格 + 预测（`feas_full`，min-of-5 配对） | 123.6 ms | 38.5 ms | **3.21×** |
 | 同进程交替 A/B（`ab.js`，逐轮比值中位数） | — | — | feas **2.9–3.4×**，SUM **2.5–2.8×** |
 | 快照 / 语义哈希 / 几何哈希 | — | — | 1.3–1.8×（接近结构上限，见下） |
+| **Rust 引擎 vs JS 参考实现**（`ab.js` 的同一口径，第二轮） | — | — | feas_predict **2.67–2.91×**、feas_full **2.32–2.38×** |
+
+> 最后一行的"参考实现"就是上一轮优化后的 JS。两轮叠加后相对**最初**的基线：
+> `feas_predict` 116.66 → 14.43 ms（**8.09×**）、`feas_full` 123.62 → 16.70 ms（**7.40×**）、
+> `pipeline_full` 136.26 → 44.07 ms（**3.09×**）。详见 `docs/perf/2026-12-13-rust-wasm-feasibility.md`。
 
 **倍数本身会随机器负载漂移**：同一份代码的绝对耗时能飘 40%，所以这里给区间。
 多次独立测量里 `feas_predict` 的比值从未低于 2.9×（最高 3.4×）——负载越高，比值越低，
@@ -127,6 +153,7 @@ bench/
 ├── compare.js      基线与改后对比，digest 不等即失败
 ├── ab.js           同进程交替 A/B（权威口径，抗机器负载漂移）
 ├── differential.js 旧实现（git 取出）与当前实现逐字节对拍
+├── native-differential.js  Rust 引擎与 JS 参考实现逐字节对拍
 ├── baseline-before.json  优化前基准（本机，min-of-5，仅作对比参考）
 └── latest.json     最近一次基准产物（gitignore，本地临时）
 ```

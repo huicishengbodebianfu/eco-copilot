@@ -1,0 +1,62 @@
+{
+  "identity": {
+    "projectId": "float",
+    "schematicName": "S1",
+    "pageName": "P1"
+  },
+  "components": [
+    {
+      "designator": "U1",
+      "pins": [
+        {
+          "pinNumber": "4",
+          "x": 100,
+          "y": 100
+        },
+        {
+          "pinNumber": "5",
+          "x": 200,
+          "y": 100
+        }
+      ]
+    },
+    {
+      "designator": "C1",
+      "pins": [
+        {
+          "pinNumber": "1",
+          "x": 400,
+          "y": 300
+        }
+      ]
+    },
+    {
+      "designator": "C2",
+      "pins": [
+        {
+          "pinNumber": "1",
+          "x": 600,
+          "y": 300
+        }
+      ]
+    }
+  ],
+  "tracks": [
+    {
+      "netName": "GND",
+      "layer": 1,
+      "x1": 100,
+      "y1": 100,
+      "x2": 200,
+      "y2": 100,
+      "width": 10
+    }
+  ],
+  "vias": [],
+  "boardOutline": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 900,
+    "y1": 600
+  }
+}
